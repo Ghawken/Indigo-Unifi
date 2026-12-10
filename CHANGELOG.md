@@ -4,6 +4,24 @@ All notable changes to this project are documented here. This starts at
 3.2.0 (the official-Integration-API rewrite); earlier history predates
 public release.
 
+## [3.14.4] - Gate: no stale-read races, no pulse mid-move
+
+- **Per-door lock.** A door is updated from four threads: commands, the
+  5 s poll, the Access WebSocket and the relock check. Each one read the
+  door and then wrote shared gate tracking, with no lock. A slow read could
+  finish after a newer one and write the old position back. On a gate that
+  looked like a local open: "opening" while closed, then a false
+  stopped/obstructed after the travel time. Each read, work-out and write
+  is now one step per door.
+- **No pulse while the gate is moving the other way.** Many gate
+  controllers stop on a mid-move pulse rather than reversing. A close sent
+  while opening (or the reverse) now waits until the move finishes, then
+  pulses. It's dropped if that move times out, and cancelled if the
+  original direction is asked for again.
+- **A gate that opens and shuts again within the travel time** now shows
+  closed straight away, instead of opening and then stopped.
+- The gate debug line now shows when Access was read and on which thread.
+
 ## [3.14.3] - Access doors: fill Last Access and device info states
 
 The Access Door device's **lastAccessUser**, **lastAccessTime**,

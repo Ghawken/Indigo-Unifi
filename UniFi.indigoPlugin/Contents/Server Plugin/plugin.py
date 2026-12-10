@@ -38,7 +38,7 @@ from http.cookiejar import CookieJar
 # Constants
 # ============================================================================
 
-PLUGIN_VERSION       = "3.14.3"
+PLUGIN_VERSION       = "3.14.4"
 
 # Default ports
 DEFAULT_HTTPS_PORT   = 443
@@ -6103,6 +6103,8 @@ class Plugin(indigo.PluginBase):
                 # counts as fully open once the travel time has passed.
                 if pos == "open" and elapsed >= travel:
                     del gate["move"]
+                elif pos == "closed" and move.get("sensor_changed"):
+                    del gate["move"]             # it opened and has already shut again
                 elif pos == "open" or elapsed < travel:
                     return "opening", False
                 else:
@@ -6131,11 +6133,25 @@ class Plugin(indigo.PluginBase):
 
     def _gate_command(self, dev, controller, cid, door_id, open_it):
         """Open (True) or close (False) a gate by pulsing its relay."""
+        with self._door_lock(door_id):
+            self._gate_command_locked(dev, controller, cid, door_id, open_it)
+
+    def _gate_command_locked(self, dev, controller, cid, door_id, open_it):
         api = controller["access_api"]
+        gate = controller.setdefault("gates", {}).setdefault(door_id, {})
         state = dev.states.get("doorState", "")
         want = "open" if open_it else "closed"
         if state in (want, "opening" if open_it else "closing"):
+            gate.pop("queued", None)             # changed its mind back
             self.logger.info(f"{dev.name}: already {state}")
+            return
+        if state in ("opening", "closing"):
+            # Moving the other way. On most gate controllers a pulse mid-move
+            # stops the gate rather than reversing it, so wait for this move
+            # to finish and then send the command (see _gate_run_queued).
+            gate["queued"] = want
+            self.logger.info(f"{dev.name}: {state} - will {'open' if open_it else 'close'} "
+                             f"once it has finished (a pulse now would stop it)")
             return
         if not open_it and dev.pluginProps.get("gateCloseAction", "pulse") == "none":
             self.logger.info(f"{dev.name}: not pulsing to close - set to close by itself")
@@ -6146,11 +6162,28 @@ class Plugin(indigo.PluginBase):
         controller.setdefault("door_relock_pending", {})[door_id] = {
             "unlocked_at": time.time(), "opened": False, "gate": True,
         }
-        gate = controller.setdefault("gates", {}).setdefault(door_id, {})
+        gate.pop("queued", None)
         gate.pop("stopped", None)                # a new move clears an obstruction
         gate["move"] = {"target": want, "since": time.time()}
         self.logger.info(f"{dev.name}: {'Opening' if open_it else 'Closing'} (relay pulsed)")
         self._update_door_states(cid, door_id)
+
+    def _gate_run_queued(self, controller, controller_id, door_id, dev_id, gate_state):
+        """Send a command that arrived while the gate was moving the other
+        way, once that move has finished. Called with the door lock held."""
+        gate = controller.get("gates", {}).get(door_id) or {}
+        queued = gate.get("queued")
+        if not queued or gate_state in ("opening", "closing"):
+            return
+        del gate["queued"]
+        if gate_state == queued:
+            return
+        dev = indigo.devices[dev_id]
+        if gate_state == "stopped":
+            self.logger.warning(f"{dev.name}: didn't finish its move - "
+                                f"not sending the waiting {'open' if queued == 'open' else 'close'}")
+            return
+        self._gate_command_locked(dev, controller, controller_id, door_id, queued == "open")
 
     def _poll_gates(self, controller_id):
         """Re-read every gate each tick (5s). A gate mostly moves on its own
@@ -6164,12 +6197,31 @@ class Plugin(indigo.PluginBase):
         for door_id in list(controller.get("gates", {})):
             self._update_door_states(controller_id, door_id)
 
+    def _door_lock(self, door_id):
+        """Per-door lock. A door is updated from four threads (commands on
+        MainThread, the 5 s poll, the Access WebSocket, the relock check):
+        holding this across get_door -> compute -> write makes each update
+        one step, so a slow read can't land after a newer one and write a
+        stale position (which on a gate looked like a local open, then a
+        false stopped / obstructed). Re-entrant: a command holds it and
+        then calls _update_door_states."""
+        locks = self.__dict__.setdefault("_door_locks", {})
+        lock = locks.get(door_id)
+        if lock is None:
+            lock = locks.setdefault(door_id, threading.RLock())   # atomic under the GIL
+        return lock
+
     def _update_door_states(self, controller_id, door_id):
+        with self._door_lock(door_id):
+            self._update_door_states_locked(controller_id, door_id)
+
+    def _update_door_states_locked(self, controller_id, door_id):
         controller = self.controllers.get(controller_id)
         if not controller or "access_api" not in controller:
             return
         try:
             door = controller["access_api"].get_door(door_id)
+            read_at = time.time()
             dev_id = controller["doors"].get(door_id)
             if not dev_id or dev_id not in indigo.devices:
                 return
@@ -6215,7 +6267,9 @@ class Plugin(indigo.PluginBase):
                     self.logger.debug(
                         f"{dev.name}: gate {dev.states.get('doorState')!r} -> {gate_state!r} "
                         f"(Access door_position_status={position!r}, "
-                        f"relay={door.get('door_lock_relay_status')!r}, obstructed={obstructed})")
+                        f"relay={door.get('door_lock_relay_status')!r}, obstructed={obstructed}; "
+                        f"read {time.strftime('%H:%M:%S', time.localtime(read_at))}"
+                        f".{int(read_at * 1000) % 1000:03d} on {threading.current_thread().name})")
                 states = [st for st in states if st["key"] not in ("status", "onOffState")]
                 states += [
                     {"key": "status",     "value": gate_state},
@@ -6232,6 +6286,9 @@ class Plugin(indigo.PluginBase):
             except Exception as e:
                 if self._debug:
                     self.logger.debug(f"updateStatesOnServer({dev.name}) failed: {e}")
+
+            if self._is_gate(dev):
+                self._gate_run_queued(controller, controller_id, door_id, dev_id, gate_state)
 
             # Fire triggers
             if is_locked != prev_locked:
