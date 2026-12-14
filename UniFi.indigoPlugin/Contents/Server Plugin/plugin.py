@@ -3149,6 +3149,10 @@ class Plugin(indigo.PluginBase):
         for trigger in indigo.triggers.iter("self"):
             if trigger.pluginTypeId != event_id:
                 continue
+            # iter("self") includes disabled triggers and execute() ignores the
+            # flag. A trigger with no readable flag is treated as enabled.
+            if not getattr(trigger, "enabled", True):
+                continue
             # Support both 'device' and 'deviceId' field names for compatibility
             device_filter = trigger.pluginProps.get("device", "") or \
                             trigger.pluginProps.get("deviceId", "")
