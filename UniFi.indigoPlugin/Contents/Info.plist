@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>PluginVersion</key>
-	<string>3.14.4</string>
+	<string>3.14.5</string>
 	<key>ServerApiVersion</key>
 	<string>3.4</string>
 	<key>IwsApiVersion</key>
@@ -13,12 +13,12 @@
 	<key>CFBundleIdentifier</key>
 	<string>com.durosity.indigoplugin.unifi</string>
 	<key>CFBundleVersion</key>
-	<string>1.2.0</string>
+	<string>1.0.0</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>https://github.com/durosity/Indigo-Unifi</string>
+			<string>https://github.com/durosity/IndigoUnifi</string>
 		</dict>
 	</array>
 </dict>
