@@ -4,6 +4,32 @@ All notable changes to this project are documented here. This starts at
 3.2.0 (the official-Integration-API rewrite); earlier history predates
 public release.
 
+## [3.14.5] - Merge upstream 3.12.22 and 3.12.26
+
+Merges durosity's upstream releases 3.12.22 and 3.12.26 (which include
+3.12.15-3.12.25 of that line) into this line. Those upstream entries follow
+the 3.12.15 entry below, so 3.12.15-3.12.19 appear twice: once for this
+line, once for upstream.
+
+- **WebSocket reconnects:** upstream's rule is kept - a 404, 401 or 403 is
+  only permanent if the socket has never connected; 502/503 always retry.
+  The masked ping/pong (3.12.16) is unchanged.
+- **Protect/Access startup:** upstream's background retry is kept. Its new
+  code uses this line's debug flag, so its debug lines follow the Event Log
+  and log file level settings.
+- **Event feed health:** upstream's 30 s grace period is kept, and an outage
+  still clears the linked Package Camera (3.12.16).
+- **Doorbell:** one ring per press (3.12.16) and upstream's single state
+  write per event are both kept.
+- **New upstream menus** (Matter Node, Thread Border Router) use the
+  "any" / "none" ids from 3.12.18, and a new Matter Node or Thread Border
+  Router device can't be saved on the "(none found ...)" placeholder.
+- **Write reduction:** upstream's "skip unchanged states" also writes a
+  state whose display text changed, so a gate still shows Opening / Open /
+  Closing (its on/off value stays the same through those).
+- **Package Camera:** event states are copied from the camera after the
+  write, not from the copy read before it.
+
 ## [3.14.4] - Gate: no stale-read races, no pulse mid-move
 
 - **Per-door lock.** A door is updated from four threads: commands, the
@@ -272,6 +298,408 @@ HomeKitLink Siri and other external viewers depend on. The duplicate is
 removed; the single remaining checkbox is read by the existing code
 unchanged. All other ConfigUI blocks were checked for duplicate field ids:
 none found.
+
+## [3.12.26] - "Event feed disconnected" warnings fired on routine reconnects
+
+User report after 3.12.23: "Protect event feed disconnected" / "restored" appearing
+roughly every minute. The feed itself was fine (doorbell presses registered).
+
+- **Cause:** Protect deliberately closes its event/device subscriptions every minute
+  or two, and the plugin reconnects within a second or two - behaviour this plugin
+  has long known about (see `UnifiWebSocket._read_frames`). The feed-drop warning
+  added in 3.12.23 treated each of those routine reconnects as an outage. Reproduced
+  in simulation: 12 routine reconnect cycles produced 12 warning/restored pairs.
+- **Older side effect, same cause:** whenever the 5-second health check happened to
+  land inside a reconnect gap it declared the feed down and reset `motionDetected`,
+  `personDetected` and the other live-event states to False - wiping an ongoing
+  motion or detection mid-event. Present since `eventFeedLive` was introduced; only
+  invisible because nothing was logged.
+- **Fix:** the feed only counts as down once it has been gone for more than 30
+  seconds (`EVENT_FEED_GRACE_SEC`). Routine reconnects are now silent and leave
+  states alone. A genuine outage (Protect restarting) is still reported: one
+  warning once the 30s have passed, one "restored" line on recovery, and the
+  live-event states cleared exactly as before.
+- **Narrower window for lost events:** after Protect cleanly closes a connection
+  that had been up for 10 seconds or more, the plugin now reconnects immediately
+  instead of waiting a fixed 1 second. That second was time in which an event - a
+  doorbell ring - could be lost. Short-lived connections still wait 1s so a server
+  that closes every new connection can't cause a tight reconnect loop. Applies to
+  all of the plugin's WebSockets (Network, Protect, Access).
+- Tested with a fake clock: routine reconnects (12 cycles) log nothing and leave
+  state alone; a 40s outage logs exactly one warning and one recovery line; the
+  reconnect-delay rules hold at the 10s boundary. 13/13 pass on this version,
+  versus 7/13 on 3.12.25. The startup-retry (59) and WebSocket/doorbell suites
+  still pass.
+
+## [3.12.25] - Nothing stays dead because it was unavailable at startup
+
+Follow-on to 3.12.24 (which did this for Access only). Audited every connection
+the plugin makes at startup for the same flaw - "try once, and if the service
+isn't answering right now, give up until someone reloads the plugin" - and fixed
+each one. Realistic triggers: the Mac booting before the console after a power
+cut, a console or UNAS update/restart, an app (Protect, Access) restarting.
+
+- **Protect** (previously one-shot): if it isn't answering at startup, the
+  controller still connects (Network etc. are unaffected) and Protect is retried
+  in the background - first after 30s, doubling up to every 5 minutes, on its own
+  thread so it can't stall polling. On success it opens the devices/events
+  sockets, links every existing camera, sensor, package camera and alarm profile,
+  and logs once. Until then those devices show "Waiting for Protect (retrying)"
+  instead of "Error: Protect not enabled".
+- **Protect fast-motion channel**: if Protect connected but the legacy login
+  didn't work that time, the channel used to be skipped for good. It's now
+  retried separately.
+- **UNAS** (previously the worst case): an unreachable UNAS at startup logged an
+  error and returned *before the controller was registered* - and the poll loop
+  only visits registered controllers, so nothing could ever retry it. A
+  controller that fails to start in a retryable way is now retried in the
+  background until it connects. Failures retrying can't fix (bad credentials,
+  missing config) still stop immediately with a clear error.
+- **Main controller, unexpected error mid-start**: same "never registered, never
+  retried" problem, and it also leaked any sockets it had already opened. Those
+  are now stopped, and the start is retried.
+- **Access** folded into the same mechanism as Protect (behaviour as in 3.12.24).
+- **Broader error handling at startup.** Handlers only caught `UnifiAPIError`, but
+  a 404 is a separate exception class, and urllib doesn't wrap every low-level
+  failure (a connection reset or read timeout while reading a response arrives
+  as a raw OSError / http.client exception). Any of those at startup used to
+  abort the whole controller connection. They are now treated as "unavailable".
+- **Quiet while retrying.** The first failure is logged once, with "will keep
+  retrying in the background"; later failed attempts log at debug only, so a
+  long outage doesn't fill the log. Success logs once.
+- Tested with simulated outcomes (refused, 404, connection reset, remote
+  disconnect, timeout, bad credentials, down-then-up, backoff cap, controller
+  stopped mid-attempt, device deleted/disabled/stopped, socket cleanup): 59/59
+  pass, and the 3.12.23 WebSocket/doorbell checks still pass. Not yet exercised
+  against a real console or UNAS restart.
+
+## [3.12.24] - Access no longer gives up if it isn't reachable at startup
+
+Hardening ahead of Protect 8.0, where Ubiquiti has announced that UniFi Access
+merges into Protect (no release date or API details published yet). This plugin
+talks to Access through its own developer API, so it needs to cope with Access
+being absent, restarting or changing - and until now it didn't.
+
+- **Retry in the background.** If the Access Developer API wasn't answering when
+  the plugin started (Access restarting, the Mac booting before the console had
+  finished), the plugin logged one warning and never tried again, leaving door
+  devices offline until a manual reload. It now retries - first after 30s,
+  doubling up to every 5 minutes - on its own thread, so a slow connection can't
+  stall the poll loop. On success it connects the Access notification socket,
+  links up the existing door devices, and logs a single info line. While waiting,
+  door devices show "Waiting for Access (retrying)" instead of the misleading
+  "Error: Access not enabled". A rejected token still stops retrying with a clear
+  error, since retrying can't fix that.
+- **A 404 from Access no longer takes the whole controller down.** The Access
+  error handler caught two of the three exception types the Access client can
+  raise; a 404 (`UnifiNotFoundError`, a separate class from `UnifiAPIError`)
+  escaped to the outer handler, which abandoned the *entire* controller
+  connection - Network and Protect included - over an optional integration. It is
+  now treated as "Access unavailable" and the rest of the controller connects
+  normally. This is exactly the failure a removed or moved Access API could cause.
+- Tested with simulated Access outcomes (refused, 404, bad token, down-then-up,
+  backoff cap, controller stopped mid-attempt): 21/21 checks pass. Not yet
+  exercised against a real Access restart.
+
+## [3.12.23] - Event feed no longer dies for good when Protect restarts
+
+User report: the doorbell stopped registering rings. The device dump showed
+the last ring on Dec 5, the last motion on Dec 8, and `eventFeedLive` false -
+so the whole Protect event feed was down (motion, person/vehicle/package,
+audio and rings alike), not just the doorbell.
+
+- **Root cause (long-standing):** the WebSocket reconnect loop treated a
+  502, 503 or 404 on reconnect as *permanent* and stopped for good. UniFi OS
+  answers 502/503 while an app behind it (Protect, Network, Access) is
+  restarting - an update, a camera firmware change, a crash - so a single
+  reconnect attempt that landed mid-restart killed that socket until the
+  plugin was reloaded. The only trace was a debug-level log line.
+  Now: if a socket has *ever* connected, 502/503/404 and 401/403 are treated
+  as transient and retried with the usual backoff. A genuinely permanent
+  failure (404 or a rejected key on the very first attempt) still stops, but
+  now says so at warning level instead of silently.
+- **New:** one warning when the Protect event feed drops and one info line
+  when it recovers (per controller, not per camera or per tick), so an outage
+  can't pass unnoticed again.
+- **Bug I introduced in 3.12.22, fixed:** the state-write helper compared new
+  values against the device object it was handed, but Indigo device objects
+  are snapshots. The doorbell's 5-second auto-clear used an object captured
+  *before* the ring, saw `doorbellRinging` as already False, and skipped the
+  write - so after the first ring it would have stayed True indefinitely.
+  The helper now always diffs against the server's current copy, which also
+  protects every other long-lived device reference (e.g. controller devices
+  stored at startup).
+- Verified with a simulated-socket test of both versions: on 3.12.22 a single
+  503 after a good connection ended the socket permanently and the doorbell
+  clear was dropped; on 3.12.23 the socket reconnects and the clear is
+  written (15/15 checks pass). Not yet exercised against a real Protect
+  restart.
+
+## [3.12.22] - Plugin-wide state-write reduction
+
+User measured this directly via SQL Logger history: every state was being
+written with its own separate `updateStateOnServer()` call, so one
+refresh or event became several separate Indigo writes in the same
+second - contributing to the Indigo client locking up. Fixed throughout
+the entire plugin, not patched in one or two places:
+
+- **New shared helper, `_apply_device_states(dev, states)`** - diffs
+  every entry against `dev.states` first and sends only genuine changes,
+  in a single `updateStatesOnServer()` call. This is now the one place
+  every state write in this file goes through.
+- **Every individual `updateStateOnServer()` call in the file has been
+  converted** - both the handful of genuinely sequential cases (a camera
+  event handler writing up to 14 separate states for one message) and
+  the much larger number of single-state writes scattered through
+  error-handling branches (now also benefiting from the diff, so a
+  persistent error state doesn't get rewritten identically every poll).
+- **The two WS event handlers most likely to fire repeatedly got the
+  closest attention**: the camera events handler (`_on_protect_events_ws`,
+  confirmed 14 individual calls down to 1 batched+diffed call) and the
+  private-WS fast motion path (5 down to 1, with the write ordered
+  correctly before the existing Package Camera state mirror, which reads
+  `dev.states` immediately afterward and needs it already current).
+  `_check_event_feed_health` (runs every 5-second poll tick) and
+  `_update_client_states` also cleaned up.
+- **New `_apply_countdown_state(dev, key, seconds_remaining, force=False)`
+  helper**, for any future "time remaining" style state: converts to
+  whole minutes for the actual Indigo write (never seconds) and throttles
+  that write to at most once per 30 seconds, while whatever internal
+  logic is doing the real timing keeps using the exact value it already
+  had - a `force=True` override exists for a genuine transition (started,
+  or just hit zero) that shouldn't wait for the throttle. Searched this
+  codebase thoroughly, by state name and by "seconds" in every Devices.xml
+  label, and found no existing state actually matching this pattern -
+  built as ready infrastructure for if one's added later, not a fix for
+  something currently misbehaving.
+- Confirmed nothing about responsiveness changed: every genuine state
+  transition (on/off, open/closed, a new detection, a new value) still
+  writes immediately, in the same single call as before - only the
+  volume of redundant, unchanged, or unnecessarily-separate writes was
+  reduced.
+
+## [3.12.21] - Fixed auto-redeploy never actually firing after a UniFi OS update
+
+User hit this directly: a UniFi OS update wiped the fan control script,
+and the systemd service crash-looped (tens of thousands of restart
+attempts logged) until they manually clicked Deploy themselves - the
+"auto-redeploy" feature from 3.1.x didn't do what its name promised.
+
+Root cause, confirmed by reading the actual logic rather than guessing:
+the once-a-day auto-redeploy check gated on the `fanControlDeployed`
+*state* to decide "was this deployed before, safe to fix automatically
+without asking." But that state is exactly what a separate, more
+frequent check sets to `False` the moment a redeploy becomes needed - so
+by the time the daily check ran, it saw "not deployed," read that as
+"this was never set up, wait for the user," and skipped itself. Every
+single day. Indefinitely.
+
+- **Fixed the gate**: now uses a new, persistent `fanControlEverDeployed`
+  *prop* - set once when Deploy is first clicked, never touched by any
+  periodic check - so "currently broken" and "never set up" can no
+  longer be confused.
+- **Existing installs migrate automatically**: if your fan control is
+  already working, the prop gets set the next time the plugin confirms
+  that (no need to manually re-click Deploy just to activate the fix).
+- **Much faster recovery**: the fixed auto-redeploy logic is now folded
+  into the existing 5-minute deployment-status check instead of running
+  on its own separate once-a-day schedule - recovery now happens in
+  minutes, not up to a day (and, as observed, not indefinitely). Retries
+  are still capped (at most every 15 minutes) so a structurally broken
+  redeploy - bad SSH credentials, bundled assets missing, disk full -
+  doesn't hammer the UNAS forever.
+
+## [3.12.20] - Thread Border Router - UniFi Network 11+
+
+The infrastructure layer underneath 3.12.19's Matter Node: that device
+reports a Matter device's own commissioning status, this reports whether
+the border router carrying its Thread mesh (e.g. a HomePod) is actually
+reachable. A border router going offline explains a Matter device
+misbehaving for a reason that has nothing to do with the device itself -
+a separate, complementary signal, not an overlapping one.
+
+Confirmed real endpoint (`v2/api/site/{site}/thread-networks`), found
+alongside Matter Node while investigating UniFi Network 11. Note the API
+actually returns a list of Thread *networks*, each containing its own
+`border_routers` array - flattened in `get_thread_border_routers()` since
+a router, not the network as a whole, is what gets tracked individually.
+
+- **New device type: Thread Border Router** (`threadBorderRouter`,
+  `type="sensor"`, deliberately read-only like Matter Node - no control
+  actions). States: router name, Thread network name, IP, model,
+  last-seen. On/Off reflects the router's own `fresh` flag (Online/
+  Offline).
+- **New trigger**: "Thread Border Router: Went Offline" - fires when a
+  previously-reachable router stops being reported as fresh.
+- Bulk discovery ("Discover Thread Border Routers") and a diagnostic
+  dump button, same conventions as every other device type.
+
+Also investigated alongside this (see ROADMAP.md): WAN SLAs (found, but
+only returns monitoring *configuration*, not live results - not built),
+and whether UniFi's newer `clients/active` endpoint should replace the
+existing client data source (a separate question, not acted on here).
+
+## [3.12.19] - Matter Node (Thread status) - UniFi Network 11+
+
+Confirmed real v2 endpoint (`/proxy/network/v2/api/site/{site}/matter/nodes`),
+found while investigating whether UniFi Network 11's PostgreSQL migration
+changed anything for this plugin (it didn't - this is unrelated, a
+separate new feature that happened to ship in the same release).
+
+Deliberately narrow in scope, on purpose: a dedicated Matter/Thread
+controller plugin already exists for Indigo and does the actual
+device-control job properly (reading/writing a device's real clusters).
+This isn't trying to compete with or duplicate that. What UniFi's own
+data gives us is different and much smaller: whether its Thread border
+router currently has a given device commissioned and healthy - network-
+side status, not device state. The one genuine use for this is
+diagnostic - a second, independent signal for telling "Thread/network
+problem" apart from "device/cluster problem" when a Matter device is
+acting up.
+
+- **New device type: Matter Node** (`matterNode`, `type="sensor"`,
+  deliberately read-only - no control actions at all). States: node
+  name, Thread status, Thread channel, Matter controller vendor (Apple/
+  Google/Amazon when UniFi reports it), the linked client's MAC
+  (confirmed to match an existing client device's MAC exactly), error
+  code, and last-commissioned time. `onOffState` is Healthy when status
+  is COMMISSIONED, the raw status otherwise.
+- **New trigger**: "Matter Node: Dropped Off Thread" - fires when a
+  previously-healthy node stops reporting COMMISSIONED.
+- Bulk discovery ("Discover Matter Nodes") and a diagnostic dump button,
+  same conventions as every other device type. The pairing code
+  (`setup_code`, confirmed present in the raw payload) is always
+  redacted, even in the diagnostic dump - a log file isn't where that
+  belongs regardless of debug mode.
+
+## [3.12.18] - Plugin icon added
+
+`Contents/Resources/icon.png` (256×256, Indigo's documented "optimal"
+size for this) - an upscale of the existing plugin icon design, not a
+redraw. Will now be included in the bundle going forward; the Resources
+folder is no longer stripped entirely from delivered builds, just
+trimmed to this one file plus anything else genuinely needed there,
+rather than removed outright.
+
+Deliberately does NOT include Ubiquiti's actual UniFi/Ubiquiti "U" logo.
+Checked their own published trademark guidelines directly before doing
+anything here: they explicitly prohibit placing the Ubiquiti/UniFi mark
+"next to products that are not made by Ubiquiti" or in any way that
+"could lead to ambiguity or misunderstanding as to Your relationship
+with Ubiquiti" - exactly this situation. Indigo's own plugin guide is
+more permissive in general ("we believe that the vast majority of
+companies won't mind... if there is an issue it's easy for us to
+remove"), but that's Indigo's risk tolerance for its own store, not
+Ubiquiti's stated position as the actual rights holder - followed the
+latter.
+
+## [3.12.17] - Fixed every remaining declared-but-unwritten state found in a full audit
+
+Ran a systematic audit for the same bug class as 3.12.11/3.12.16 (states
+declared in Devices.xml that no code actually writes) across every device
+type, rather than waiting for the next one to surface by accident. First
+pass had real false positives (loop/variable-based writes, and one
+whitespace variation, don't match a naive literal-string search) - each
+finding below was confirmed by directly reading the relevant function
+and, where real data was needed, checking it against a live controller
+(both a wired and a wireless client, and a switch port).
+
+- **`unifiPort`** - 12 states fixed: `portNumber`, `portIdx`, `enabled`,
+  `fullDuplex`, `poeCapable`, `poeVoltage`, `poeCurrent`, `hasClient`,
+  `clientMac`, `clientName`, `rxPackets`, `txPackets`. `hasClient`/
+  `clientMac` come from the port's own `last_connection` object
+  (confirmed real) rather than needing a separate cross-reference lookup
+  against the client list; `clientName` still needs one client lookup
+  for the name itself.
+- **`clientDevice`** - the remaining states fixed: `oui`, `clientName`,
+  `rxPackets`, `txPackets`, `connectedSince`, `lastSeenAge`, `channel`,
+  `signalStrength`, `radio`, `rxRate`, `txRate`, `experience`,
+  `poeAvailable`, `poeEnabled`, `poePower`, `portNumber`, `apName`.
+  `oui`/`portNumber` are intentional duplicates of `manufacturer`/
+  `switchPort` (same source data, kept for anyone already using the
+  older state name). `rxRate`/`txRate`/`channel`/`signalStrength`/
+  `radio` are wireless-only - there's no equivalent "current rate"
+  concept for a wired link, only its fixed speed, which isn't the same
+  thing. `experience` is written only when UniFi actually reports it -
+  confirmed not every client has this.
+  - **Not fixed - no real data found**: `isHome`. Checked directly
+    against both a wired and wireless client; UniFi's `is_guest` is a
+    different concept (guest WLAN membership) and isn't a reliable
+    stand-in. Left unpopulated rather than guessed.
+- **`clientDevice`'s "State Column Display" setting** - now actually
+  does something: populates a `display` state with whichever value you
+  pick. Can't do what it originally seemed to promise, though - Indigo's
+  device list always shows a relay-type device's On/Off status in its
+  State column, with no per-device override mechanism, so `display` is
+  useful on Control Pages and in triggers but won't change what the
+  device list itself shows. Help text and the field's own label updated
+  to say so plainly rather than leave that implied incorrectly.
+
+Also noted for the roadmap, not built here (API groundwork exists, no
+device/state to expose it yet): UniFi Access policies
+(`get_access_policies`), and UNAS firmware/app update checking
+(`get_firmware_update_info`/`get_app_update_info`, which could become an
+`updateAvailable`-style state on the Drive controller).
+
+## [3.12.16] - Real PoE control from a client device, not just block/unblock
+
+3.12.15 removed a dead `controlMode` config field that *claimed* On/Off
+would control PoE but never actually did. Turns out that was genuinely
+wanted, just never built - this version builds it for real.
+
+- **Control Mode is back**, properly wired up this time, with three real
+  options: **PoE Control** (On/Off toggles power), **PoE Reboot** (Off
+  power-cycles), and **Block/Unblock** (the previous network-access
+  behavior, still available for anyone who wants it specifically).
+  Defaults to PoE Control.
+- **Dynamic port lookup**: PoE/Reboot modes fetch the client's current
+  switch/port fresh at the moment of the action (`is_wired`/`sw_mac`/
+  `sw_port`, all confirmed real fields) rather than requiring a separate
+  fixed Port device - if a client moves to a different switch or port,
+  this follows it automatically.
+- **WiFi clients still can't use PoE/Reboot mode** (there's no port to
+  control) - same refusal as 3.12.15, now phrased around "no port" rather
+  than "block is risky," plus pointed at Block/Unblock mode as an
+  alternative for that specific case.
+- **Fixed four declared-but-never-written states** found while building
+  this: `connectionType`, `switchMac`, `switchPort`, `switchName` were
+  always blank for every client device, wired or not - same bug class as
+  the Controller device's stats fixed in 3.12.11. Now populated from the
+  same fresh per-action lookup described above.
+- **`onOffState`'s meaning now matches whatever Control Mode is set to**:
+  PoE Control/Reboot show the port's actual current PoE status ("PoE On"/
+  "PoE Off"/"Not Wired"), Block/Unblock shows the original "Connected"/
+  "Blocked"/"Offline" - same branching convention `unifiPort` already
+  uses for its own control mode.
+
+## [3.12.15] - Client devices no longer block/unblock WiFi clients via On/Off, and a stale config field is gone
+
+User noticed that toggling a WiFi client device Off results in it showing
+"Blocked" - correct, but concerning: On/Off here has always meant Block/
+Unblock at the network level, which is a far bigger, more persistent
+action than a toggle implies, and easy to trigger by accident with no
+equivalent of a wired client's own PoE port toggle to reach for instead.
+
+- **On/Off is now refused entirely for WiFi clients** - logs a clear
+  explanation and changes nothing, rather than silently banning a device
+  from the network on a misclick. Wired clients are unaffected: On/Off
+  still blocks/unblocks them, same as before.
+- The dedicated **Block Client**/**Unblock Client** actions (deviceFilter
+  clientDevice - these already existed) are the way to do this
+  intentionally for any client, wired or wireless, and are what the new
+  error message points to.
+- **Found and removed a genuinely stale config field while investigating**:
+  `clientDevice`'s own config dialog had a "PoE Control Options" section
+  (a `controlMode` menu, "PoE Control"/"PoE Reboot") with help text
+  claiming On/Off would control PoE on a wired port. Checked every single
+  reference to `controlMode` in the codebase - all five are exclusively
+  for the separate `unifiPort` device; none were ever read for
+  `clientDevice`. This looks like a copy-paste leftover from `unifiPort`'s
+  own config that was never wired up or removed - PoE control for a
+  client's connected port was never actually implemented, only promised
+  by UI text that didn't match the code. Removed the dead field and
+  replaced the help text with an accurate description of what On/Off
+  actually does now.
 
 ## [3.12.14] - Fixed NameNotUniqueError during bulk client discovery
 
