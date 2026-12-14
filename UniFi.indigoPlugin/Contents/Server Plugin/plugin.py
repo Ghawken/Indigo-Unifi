@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 # UniFi Plugin for Indigo Domotics
 # Author: Durosity
-# Version: 3.12.26
+# Version: 3.12.28
 #
 # Architecture:
 #   - Network:  Official Integration API (X-API-KEY) where possible,
@@ -37,7 +37,7 @@ from http.cookiejar import CookieJar
 # Constants
 # ============================================================================
 
-PLUGIN_VERSION       = "3.12.26"
+PLUGIN_VERSION       = "3.12.28"
 
 # Default ports
 DEFAULT_HTTPS_PORT   = 443
@@ -54,10 +54,18 @@ WS_RECONNECT_INITIAL_SEC     = 5
 WS_RECONNECT_MAX_SEC         = 300
 WS_RECONNECT_BACKOFF_FACTOR  = 2
 
-# Protect closes its event/device subscriptions on its own every minute or two
-# and we reconnect within a second or so. That's routine, not an outage, so the
-# events feed only counts as DOWN (eventFeedLive False, motion/detection states
-# cleared, a warning logged) once it has been gone longer than this.
+# Dynamic-list option ids. Indigo rejects an empty option id ("UI dynamic list
+# function returned illegal ID string (ignoring)"), so the "Any ..." choice in
+# trigger menus and the "(none found ...)" placeholder in device menus need real
+# ids of their own. (Ghawken, PR #1.)
+LIST_ID_ANY  = "any"
+LIST_ID_NONE = "none"
+
+# A dropped events socket is usually back within a second or two (a brief network
+# blip, or - before 3.12.28 - Protect closing the socket in response to our
+# unmasked ping, roughly once a minute). That isn't an outage, so the events feed
+# only counts as DOWN (eventFeedLive False, motion/detection states cleared, a
+# warning logged) once it has been gone longer than this.
 EVENT_FEED_GRACE_SEC         = 30
 
 # If a service (Protect, Access) or a whole controller (UNAS, or the main
@@ -1656,11 +1664,24 @@ class UnifiProtectAPI:
         return self._request("PATCH", f"{self.BASE_PATH}/cameras/{camera_id}", data=settings)
 
     def reboot_camera(self, camera_id):
-        """Reboot a camera via the integration action endpoint."""
-        return self._request("POST", f"{self.BASE_PATH}/cameras/{camera_id}/reboot")
+        """Reboot a camera.
+
+        The official integration API has no reboot endpoint - POSTing to
+        /cameras/{id}/reboot there answers 404 "Entity 'endpoint' not found"
+        (checked live by simons-plugins, issue #2). The Protect web UI reboots
+        a camera through the legacy API's POST /cameras/{id}/reboot, so use
+        that when the legacy login is configured.
+
+        Confirmed on a live camera: the action runs without error and the
+        camera restarts."""
+        if not (self.username and self.password):
+            raise UnifiAPIError(
+                "Reboot Camera needs the Protect legacy login (username and password "
+                "on the Controller): the official API has no camera reboot endpoint.")
+        return self._legacy_request("POST", f"{self.LEGACY_BASE_PATH}/cameras/{camera_id}/reboot")
 
     def get_camera_snapshot_url(self, camera_id):
-        """Build a snapshot URL using Bearer auth (must be fetched with the API key header)."""
+        """Build a snapshot URL. Fetch it with an X-API-KEY header (not Bearer - that gets a 401)."""
         return f"{self.base_url}{self.BASE_PATH}/cameras/{camera_id}/snapshot"
 
     # ------------------------------------------------------------------
@@ -2288,6 +2309,14 @@ class UnifiDriveSSH:
         client = self._connect()
         try:
             stdin, stdout, stderr = client.exec_command(command, timeout=timeout)
+            # recv_exit_status() has no timeout of its own: on a hung command or a
+            # dead connection it waits forever, freezing whichever thread called it
+            # - the polling thread, for the UNAS status checks, which silently
+            # stopped every polled update. exec_command's timeout only covers reads.
+            if not stdout.channel.status_event.wait(timeout):
+                stdout.channel.close()
+                self.close()          # drop the wedged connection; the next call reconnects
+                raise UnifiSSHError(f"SSH command timed out after {timeout}s: {command}")
             exit_code = stdout.channel.recv_exit_status()
             out = stdout.read().decode("utf-8", errors="replace")
             err = stderr.read().decode("utf-8", errors="replace")
@@ -2845,14 +2874,15 @@ class UnifiWebSocket:
             if payload is None:
                 # The server sent a proper WebSocket close frame - it ended
                 # this connection deliberately, not a failure on either
-                # side. Observed in practice on Protect's "devices"
-                # subscription specifically, recurring every ~1-2 minutes
-                # with no preceding error of any kind - looks like a
-                # deliberate server-side policy for that endpoint (a max
-                # connection lifetime, resource cycling, or similar), not
-                # anything wrong with us. Previously this returned with no
-                # logging at all, indistinguishable from a real failure
-                # without exactly this kind of log correlation exercise.
+                # side. NOTE: before 3.12.28 this was seen on Protect's
+                # subscriptions every ~1-2 minutes with no preceding error and
+                # was assumed to be a server-side policy (max connection
+                # lifetime or similar). It wasn't: our keepalive ping was sent
+                # UNMASKED, which RFC 6455 forbids for clients, and Protect
+                # answered it with a close frame (code 1002). Pings are masked
+                # now (see _send_control), so a close frame here should mean
+                # something genuinely happened - Protect restarting, for
+                # instance - and not a routine once-a-minute cycle.
                 # self._clean_close tells _loop not to apply the backoff
                 # meant for genuine connectivity problems - there's no
                 # reason to delay reconnecting just because the server
@@ -2926,22 +2956,37 @@ class UnifiWebSocket:
             buf += chunk
         return buf
 
+    def _send_control(self, sock, opcode, payload=b""):
+        """Send a control frame (ping 0x9 / pong 0xA).
+
+        RFC 6455 5.1: every frame a client sends MUST be masked, and a
+        server may close the connection on receiving an unmasked one.
+        Earlier versions sent pings/pongs unmasked, so the first keepalive
+        (or the first reply to a server ping) got the connection closed -
+        which is what produced the "Protect closes the subscription every
+        minute or two" reconnects this class used to work around: Protect
+        answers an unmasked ping with a close frame (code 1002), and answers
+        a masked one with a pong. RFC 6455 5.5: control frame payloads are
+        at most 125 bytes, so no extended length is ever needed.
+
+        Found independently by Ghawken (PR #1) and simons-plugins (issue #2,
+        verified against a live Protect); reproduced against a strict
+        reference server before fixing."""
+        payload  = (payload or b"")[:125]
+        mask_key = os.urandom(4)
+        masked   = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+        sock.sendall(struct.pack("!BB", 0x80 | opcode, 0x80 | len(payload))
+                     + mask_key + masked)
+
     def _send_ping(self, sock):
         try:
-            sock.send(struct.pack("BB", 0x89, 0))
+            self._send_control(sock, 0x9)
         except Exception:
             pass
 
     def _send_pong(self, sock, payload):
         try:
-            length = len(payload) if payload else 0
-            if length < 126:
-                header = struct.pack("BB", 0x8A, length)
-            elif length <= 0xFFFF:
-                header = struct.pack("BBH", 0x8A, 126, length)
-            else:
-                header = struct.pack("BBQ", 0x8A, 127, length)
-            sock.send(header + (payload or b""))
+            self._send_control(sock, 0xA, payload)
         except Exception:
             pass
 
@@ -3174,11 +3219,17 @@ class Plugin(indigo.PluginBase):
         for trigger in indigo.triggers.iter("self"):
             if trigger.pluginTypeId != event_id:
                 continue
+            # indigo.trigger.execute() runs a trigger even if it's disabled
+            # (checked on Indigo 2026.1 by simons-plugins, issue #2) - so a
+            # disabled trigger has to be skipped here.
+            if not trigger.enabled:
+                continue
             # Support both 'device' and 'deviceId' field names for compatibility
             device_filter = trigger.pluginProps.get("device", "") or \
                             trigger.pluginProps.get("deviceId", "")
-            # Empty = "Any device"
-            if device_filter == "" or device_filter == str(device.id):
+            # "any" = "Any device" ("" too: triggers saved by versions before
+            # 3.12.28, whose "Any" option had an empty id, must keep working)
+            if device_filter in ("", LIST_ID_ANY) or device_filter == str(device.id):
                 if self.debug:
                     self.logger.debug(f"Firing trigger '{trigger.name}' for {device.name}")
                 indigo.trigger.execute(trigger)
@@ -4871,6 +4922,12 @@ class Plugin(indigo.PluginBase):
                 continue
             dev = indigo.devices[dev_id]
             door_state = dev.states.get("doorState", "none")
+            # Access reports a closed door as "close" ("closed" kept too). Comparing
+            # against "closed" alone meant a door that had been opened and shut was
+            # never recognised as shut, so this fell through to the timeout and
+            # sent a redundant lock_now (logged as "no door-open detected").
+            if door_state == "close":
+                door_state = "closed"
 
             if door_state == "open":
                 info["opened"] = True
@@ -4918,12 +4975,14 @@ class Plugin(indigo.PluginBase):
         if connected:
             controller["event_feed_last_up"] = now
         last_up = controller.get("event_feed_last_up")
-        # Protect closes these subscriptions deliberately every minute or two
-        # (see UnifiWebSocket._read_frames) and we're back within a second or
-        # two. That routine reconnect is not an outage: treating it as one made
-        # eventFeedLive flap, cleared motion/detection states mid-event, and (in
-        # 3.12.23-3.12.25) logged a warning every minute. Only call the feed down
-        # once it has been gone for longer than EVENT_FEED_GRACE_SEC.
+        # A momentary drop (the events socket reconnecting within a second or
+        # two) is not an outage. Treating it as one made eventFeedLive flap,
+        # cleared motion/detection states mid-event, and (in 3.12.23-3.12.25)
+        # logged a warning every minute - the cause of those routine drops was
+        # our unmasked keepalive ping (fixed in 3.12.28, see
+        # UnifiWebSocket._send_control), but brief blips can still happen, so
+        # only call the feed down once it has been gone for longer than
+        # EVENT_FEED_GRACE_SEC.
         is_live = connected or (last_up is not None and now - last_up < EVENT_FEED_GRACE_SEC)
 
         # One line when the feed goes down for real and one when it recovers
@@ -7479,10 +7538,34 @@ class Plugin(indigo.PluginBase):
                     if k not in self._NO_RESTART_PROPS}
         return _relevant(origDev) != _relevant(newDev)
 
+    # Device types whose config has a menu that shows a "(none found ...)"
+    # placeholder when there's nothing to pick: type id -> (field id, label)
+    # (Ghawken, PR #1; extended with the Matter Node / Thread Border Router types)
+    _PICK_REQUIRED = {
+        "protectPackageCamera": ("parentCameraId", "parent camera"),
+        "firewallPolicy":       ("policyId",       "firewall policy"),
+        "trafficRoute":         ("routeId",        "traffic route"),
+        "portForward":          ("forwardId",      "port forward rule"),
+        "wlanDevice":           ("wlanId",         "WLAN"),
+        "alarmProfile":         ("armProfileId",   "arm profile"),
+        "matterNode":           ("nodeId",         "Matter node"),
+        "threadBorderRouter":   ("routerMac",      "Thread border router"),
+    }
+
     def validateDeviceConfigUi(self, valuesDict, typeId, devId):
         if typeId == "unifiController":
             # The last-result text is display only; do not save it into pluginProps.
             valuesDict["createResult"] = ""
+        # Refuse to save a device whose required menu is still on the
+        # "(none found ...)" placeholder - otherwise its id would be stored and
+        # used as if it were a real UniFi object id.
+        required = self._PICK_REQUIRED.get(typeId)
+        if required:
+            field_id, label = required
+            if str(valuesDict.get(field_id, "") or "") in ("", LIST_ID_NONE):
+                errors = indigo.Dict()
+                errors[field_id] = f"Pick a {label} - pick the controller first if the list is empty."
+                return (False, valuesDict, errors)
         return (True, valuesDict)
 
     def getDeviceFolderList(self, filter="", valuesDict=None, typeId="", targetId=0):
@@ -7500,19 +7583,19 @@ class Plugin(indigo.PluginBase):
         return out
 
     def getCameraList(self, filter="", valuesDict=None, typeId="", targetId=0):
-        out = [("", "Any Camera")]
+        out = [(LIST_ID_ANY, "Any Camera")]
         for d in indigo.devices.iter("self.protectCamera"):
             out.append((str(d.id), d.name))
         return out
 
     def getMatterNodeDeviceList(self, filter="", valuesDict=None, typeId="", targetId=0):
-        out = [("", "Any Matter Node")]
+        out = [(LIST_ID_ANY, "Any Matter Node")]
         for d in indigo.devices.iter("self.matterNode"):
             out.append((str(d.id), d.name))
         return out
 
     def getThreadBorderRouterDeviceList(self, filter="", valuesDict=None, typeId="", targetId=0):
-        out = [("", "Any Thread Border Router")]
+        out = [(LIST_ID_ANY, "Any Thread Border Router")]
         for d in indigo.devices.iter("self.threadBorderRouter"):
             out.append((str(d.id), d.name))
         return out
@@ -7546,12 +7629,12 @@ class Plugin(indigo.PluginBase):
             if self.debug:
                 self.logger.debug(f"getPackageCameraParentList error: {e}")
         if not out:
-            out = [("", "(no cameras found - create the parent camera device first, "
+            out = [(LIST_ID_NONE, "(no cameras found - create the parent camera device first, "
                         "then pick the controller above)")]
         return out
 
     def getSensorList(self, filter="", valuesDict=None, typeId="", targetId=0):
-        out = [("", "Any Sensor")]
+        out = [(LIST_ID_ANY, "Any Sensor")]
         for d in indigo.devices.iter("self.protectSensor"):
             out.append((str(d.id), d.name))
         return out
@@ -7573,7 +7656,7 @@ class Plugin(indigo.PluginBase):
             if self.debug:
                 self.logger.debug(f"getFirewallPolicyList error: {e}")
         if not out:
-            out = [("", "(none found - pick the controller above first)")]
+            out = [(LIST_ID_NONE, "(none found - pick the controller above first)")]
         return out
 
     def getMatterNodeList(self, filter="", valuesDict=None, typeId="", targetId=0):
@@ -7591,7 +7674,7 @@ class Plugin(indigo.PluginBase):
             if self.debug:
                 self.logger.debug(f"getMatterNodeList error: {e}")
         if not out:
-            out = [("", "(none found - pick the controller above first, or no Matter devices are commissioned yet)")]
+            out = [(LIST_ID_NONE, "(none found - pick the controller above first, or no Matter devices are commissioned yet)")]
         return out
 
     def getThreadBorderRouterList(self, filter="", valuesDict=None, typeId="", targetId=0):
@@ -7611,7 +7694,7 @@ class Plugin(indigo.PluginBase):
             if self.debug:
                 self.logger.debug(f"getThreadBorderRouterList error: {e}")
         if not out:
-            out = [("", "(none found - pick the controller above first, or no Thread border routers are present)")]
+            out = [(LIST_ID_NONE, "(none found - pick the controller above first, or no Thread border routers are present)")]
         return out
 
     def getTrafficRouteList(self, filter="", valuesDict=None, typeId="", targetId=0):
@@ -7629,7 +7712,7 @@ class Plugin(indigo.PluginBase):
             if self.debug:
                 self.logger.debug(f"getTrafficRouteList error: {e}")
         if not out:
-            out = [("", "(none found - pick the controller above first)")]
+            out = [(LIST_ID_NONE, "(none found - pick the controller above first)")]
         return out
 
     def getPortForwardList(self, filter="", valuesDict=None, typeId="", targetId=0):
@@ -7646,7 +7729,7 @@ class Plugin(indigo.PluginBase):
             if self.debug:
                 self.logger.debug(f"getPortForwardList error: {e}")
         if not out:
-            out = [("", "(none found - pick the controller above first)")]
+            out = [(LIST_ID_NONE, "(none found - pick the controller above first)")]
         return out
 
     def getWLANList(self, filter="", valuesDict=None, typeId="", targetId=0):
@@ -7663,7 +7746,7 @@ class Plugin(indigo.PluginBase):
             if self.debug:
                 self.logger.debug(f"getWLANList error: {e}")
         if not out:
-            out = [("", "(none found - pick the controller above first)")]
+            out = [(LIST_ID_NONE, "(none found - pick the controller above first)")]
         return out
 
     def getVideoModeList(self, filter="", valuesDict=None, typeId="", targetId=0):
@@ -7716,31 +7799,31 @@ class Plugin(indigo.PluginBase):
             if self.debug:
                 self.logger.debug(f"getArmProfileList error: {e}")
         if not out:
-            out = [("", "(none found - this is expected if Alarm Manager isn't set up, "
+            out = [(LIST_ID_NONE, "(none found - this is expected if Alarm Manager isn't set up, "
                         "or if it's not where this plugin currently looks; see the "
                         "instructions below)")]
         return out
 
     def getNetworkDeviceList(self, filter="", valuesDict=None, typeId="", targetId=0):
-        out = [("", "Any Device")]
+        out = [(LIST_ID_ANY, "Any Device")]
         for d in indigo.devices.iter("self.networkDevice"):
             out.append((str(d.id), d.name))
         return out
 
     def getPortDeviceList(self, filter="", valuesDict=None, typeId="", targetId=0):
-        out = [("", "Any Port")]
+        out = [(LIST_ID_ANY, "Any Port")]
         for d in indigo.devices.iter("self.unifiPort"):
             out.append((str(d.id), d.name))
         return out
 
     def getClientList(self, filter="", valuesDict=None, typeId="", targetId=0):
-        out = [("", "Any Client")]
+        out = [(LIST_ID_ANY, "Any Client")]
         for d in indigo.devices.iter("self.clientDevice"):
             out.append((str(d.id), d.name))
         return out
 
     def getDoorList(self, filter="", valuesDict=None, typeId="", targetId=0):
-        out = [("", "Any Door")]
+        out = [(LIST_ID_ANY, "Any Door")]
         for d in indigo.devices.iter("self.accessDoor"):
             out.append((str(d.id), d.name))
         return out
@@ -8930,14 +9013,16 @@ class Plugin(indigo.PluginBase):
             cid, cam_id, api = self._get_camera_api(dev)
             if not api:
                 return
-            save_path = action.props.get("savePath", "").strip()
+            save_path = os.path.expanduser(action.props.get("savePath", "").strip())
             if not save_path:
                 self.logger.warning(f"{dev.name}: No save path specified for snapshot")
                 return
 
             url = api.get_camera_snapshot_url(cam_id)
             req = urllib.request.Request(url, method="GET")
-            req.add_header("Authorization", f"Bearer {api.api_key}")
+            # The snapshot endpoint wants X-API-KEY, as _request sends; with a
+            # Bearer header it answers 401 (simons-plugins, issue #2; Ghawken, PR #1).
+            req.add_header("X-API-KEY", api.api_key)
             with api.opener.open(req, timeout=30) as response:
                 data = response.read()
             with open(save_path, "wb") as f:
@@ -10851,6 +10936,16 @@ class Plugin(indigo.PluginBase):
                           for c in api.get_all_clients() + api.get_clients()}
         except Exception as e:
             self.logger.error(f"Could not list known clients: {e}")
+            return
+
+        # An empty list means the controller didn't tell us anything (an API
+        # error that came back as [], a controller still starting up) - NOT that
+        # every client has gone. Acting on it would delete every client device
+        # and add every MAC to the "don't re-create" list. (simons-plugins, issue #2.)
+        if not (known_macs - {""}):
+            self.logger.error(
+                "Client cleanup aborted: the controller returned no known clients at all "
+                "(an API error or a controller that's still starting?). Nothing was removed.")
             return
 
         removed = 0
