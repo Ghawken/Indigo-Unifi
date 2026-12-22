@@ -391,8 +391,10 @@
 			<Field id="enableLow" type="checkbox" defaultValue="true">
 				<Label>Low quality:</Label>
 			</Field>
+			<!-- Declared twice before 3.12.28: Indigo rejects any ConfigUI with a duplicate
+			     field id, so this action's dialog could not be opened at all. -->
 			<Field id="enablePackage" type="checkbox" defaultValue="false">
-				<Label>Package camera quality:</Label>
+				<Label>Package camera (if present):</Label>
 				<Description>Only applicable to cameras with a dedicated package lens (e.g. G4 Doorbell Pro, G6 Entry).</Description>
 			</Field>
 		</ConfigUI>

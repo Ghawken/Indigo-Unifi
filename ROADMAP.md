@@ -6,6 +6,46 @@ this plugin doesn't cover yet. Commit this file so it survives between work
 sessions - a prior version of this list (DOCS_TODO.md) was lost because it
 was never added to a release.
 
+## Contributions under review: PR #1 (Ghawken) and issue #2 (simons-plugins)
+
+Taken in 3.12.28: masked WebSocket pings (the cause of the once-a-minute Protect reconnects),
+duplicate `enablePackage` field, empty dynamic-list ids, disabled triggers firing, Take Snapshot
+auth header, Remove Missing Clients on an empty list, Reboot Camera via the legacy route,
+`cryptography` cap on Intel Macs, and PR #3 (create in folder / Last result / no-Protect message).
+
+**PR #1** (Ghawken) can't be merged as it stands: it forked from 3.12.14, its version numbers
+(3.12.15-3.14.4) collide with ones already used, and it bundles unrelated themes in 16 commits.
+Items from it that are still open, to be taken individually (cherry-picked, so authorship is kept):
+- Read-only mode (opt-in, UniFi Network only) - a feature; owner's decision.
+- Gate / garage-door use for Access doors (position polling, per-door lock, obstruction timing,
+  "position never changes" diagnostics) - a large feature; owner's decision.
+- Separate Event Log and log-file levels, plus keeping the plugin's own debug flag apart from
+  Indigo's `self.debug` (whose setter also switches the Event Log handler to DEBUG).
+- Polling watchdog (reported: after about a day all polled updates stopped with nothing in the
+  log) and an SSH exit-status timeout. Plausible; needs review against our `_polling_loop`.
+- Fill the Access door's `lastAccessUser` / `lastAccessTime` / `deviceType` / `firmwareVersion`
+  from the Access WebSocket - closes a long-standing gap; needs review against our handler.
+- Camera reliability extras from its 3.12.16 commit: de-duplicate doorbell rings by event id,
+  package-camera state mirroring. Not yet reviewed.
+
+**Issue #2** items not yet verified or done (from simons-plugins' review of 3.12.26):
+- Audio detections: the first event frame carries no types and later updates are ignored, so the
+  speech / smoke / CO states may never become True.
+- Overlapping events: the first "end" clears the camera; a detection type joining mid-event is
+  dropped; `smartDetectZone` doesn't set `motionDetected`.
+- A 404 or 401/403 at *first* connect stops that WebSocket until reload (kept deliberately, now
+  logged at warning level).
+- `eventFeedLive` isn't written when Protect never connected at startup, so a stale True can
+  survive from the last run.
+- Sensor polling reads `stats.motion.isTriggered` / `stats.alarm.isTriggered`, which don't appear
+  in the API spec (unverifiable without a Protect sensor).
+- UNAS Reboot/Shutdown treat a network error as success; alarm profiles always read Disarmed
+  (already noted in the code).
+- Make `paramiko` optional (only UNAS fan control needs it) rather than capping `cryptography`.
+- Simon's questions: take the Protect event handling as a separate `protect_events.py` module with
+  its own tests, and one-PR-per-item versus grouped PRs. Also offered: a "Client: New Client
+  Connected" event with an optional SSID filter.
+
 ## Protect 8.0: UniFi Access merges into Protect - WAITING (announced, not released)
 
 Ubiquiti's Protect 7.4 announcement (Dec 2, 2026) says that with Protect 8.0

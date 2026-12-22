@@ -4,6 +4,27 @@ All notable changes to this project are documented here. This starts at
 3.2.0 (the official-Integration-API rewrite); earlier history predates
 public release.
 
+## [3.14.6] - Merge upstream 3.12.28
+
+durosity's 3.12.28 merged on top of 3.14.5 (simons-plugins' merge of 3.12.22
+and 3.12.26). New from upstream:
+
+- Controller dialog: **Create in folder**, a **Last result** line, and "No
+  Protect answered at ..." when the Protect address returns a web page.
+- Disabled triggers no longer fire.
+- Remove Missing Clients does nothing if the controller returns an empty list.
+- Reboot Camera uses the legacy route (the integration API has none).
+- A `tests/` folder: `python3 -m pytest tests`.
+
+Upstream also has its own versions of several fixes already in this fork
+(masked pings, duplicate field, empty list ids, snapshot header, SSH timeout,
+"close" relock, cryptography cap); upstream's wording was kept. The upstream
+code's `self.debug` uses inside the Plugin are now `self._debug`, as
+everywhere else since 3.14.1, and the upstream tests set `_debug`.
+
+New tests in `tests/test_gate_doors_logging.py` (15) cover gate use, the
+Access door states and the separate log levels. 88 pass.
+
 ## [3.14.5] - Merge upstream 3.12.22 and 3.12.26
 
 Merges durosity's upstream releases 3.12.22 and 3.12.26 (which include
@@ -298,6 +319,82 @@ HomeKitLink Siri and other external viewers depend on. The duplicate is
 removed; the single remaining checkbox is read by the existing code
 unchanged. All other ConfigUI blocks were checked for duplicate field ids:
 none found.
+## [3.12.28] - Contributor PR merged; the once-a-minute reconnects explained and fixed
+
+*(There is no 3.12.27: that number was a local build that was never released.)*
+
+Two contributors went through the plugin and sent fixes: **Ghawken** (Glenn Hawken,
+PR #1) and **simons-plugins** (Simon, issue #2 and PR #3). Everything here was checked
+against the code before being taken, and each bug has a regression test.
+
+**Merged: PR #3 (simons-plugins)** - Controller dialog improvements
+- New **Create in folder** menu on the Controller dialog (default: top level, so existing
+  setups behave exactly as before). Every controller-owned create path uses it: cameras,
+  sensors, network devices, ports, clients, doors, firewall, routes, port forwards, WLANs,
+  Matter, Thread, alarm profiles and package cameras. A deleted folder falls back to the top
+  level with one warning.
+- New read-only **Last result** line, e.g. "2 camera(s) created, 1 skipped (see log), in
+  folder Cameras" - previously the only feedback was a line in the event log. Changing only
+  the folder or that text no longer restarts the controller.
+- Protect on a separate NVR: when the Protect address answers with a web page (what a gateway
+  with no Protect returns) the log and the Test button now say "No Protect answered at ..."
+  and point at adding a second Controller for the NVR, instead of "invalid JSON". Help text
+  added next to the Protect tick; the Network-only sections hide when Network is unticked.
+- Adds a `tests/` folder (pytest, mocked Indigo; run `python3 -m pytest tests`).
+
+**The cause of the periodic Protect reconnects** (Ghawken PR #1; simons-plugins issue #2)
+- The plugin's WebSocket keepalive pings and pongs were sent **unmasked**. RFC 6455 requires
+  every client frame to be masked, and Protect answers an unmasked ping with a close frame
+  (code 1002) - so every quiet subscription was dropped at its first keepalive, roughly once
+  a minute. This was long believed to be Protect closing sockets by design (and the reconnect
+  logic, the 3.12.26 grace period and its comments were built around that). It was us.
+- Pings and pongs are now masked (`_send_control`). Verified three ways: simons-plugins against
+  a live Protect; here, with the real client against a strict reference server (an idle
+  connection now stays up instead of dying at its first ping - 14s test: 5 forced disconnects
+  before, none after); and by Ghawken's identical fix. Expect the 1-minute reconnect cycle -
+  and the brief window in which an event could be missed - to disappear. The 3.12.26 grace
+  period stays: it still covers genuine drops. Not yet watched on a live Protect here.
+
+**Other fixes**
+- **"Enable RTSP Streaming" dialog could not be opened** (Ghawken): the `enablePackage`
+  checkbox was declared twice in Actions.xml and Indigo rejects any ConfigUI with a duplicate
+  field id. Introduced with the Package Camera work (3.12.9).
+- **"UI dynamic list function returned illegal ID string"** (Ghawken): Indigo rejects an empty
+  option id, and every "Any camera/sensor/device/port/client/door/node/router" choice and every
+  "(none found ...)" placeholder used one. They now use "any" / "none". Triggers saved with
+  the old empty id keep working, and a device can no longer be saved while a menu is still on
+  its placeholder (extended to the Matter Node and Thread Border Router types).
+- **Disabled triggers still fired** (simons-plugins): `indigo.trigger.execute()` runs a
+  disabled trigger, so `_fire_trigger` now skips them.
+- **Take Snapshot returned 401** (simons-plugins; Ghawken): the request sent a Bearer
+  header; the snapshot endpoint wants `X-API-KEY`. The save path now accepts `~`, and the
+  dialog says the path is required (it said "optional").
+- **Remove Missing Clients could delete every client device** (simons-plugins): if the
+  controller returned an empty client list - an API error that came back as `[]`, a controller
+  still starting - every client device was deleted and every MAC added to the "don't
+  re-create" list. An empty list now aborts the cleanup with an error and removes nothing.
+- **Reboot Camera** (simons-plugins): the integration API has no reboot endpoint (Protect
+  answers 404). It now uses the legacy API's `POST /cameras/{id}/reboot`, the route the Protect
+  web UI uses, when the Protect legacy login is configured; without it the action explains
+  why. Confirmed on a live camera: the action runs without error and the camera restarts.
+- **A hung UNAS SSH command froze all polling** (Ghawken): `recv_exit_status()` has no
+  timeout of its own, and the UNAS status checks run on the single polling thread - so one
+  wedged command or dead connection silently stopped every polled update, for every controller,
+  with nothing in the log. The wait is now bounded by the command's timeout; on expiry the
+  connection is dropped and an error is logged.
+- **Auto-relock never recognised a closed door** (Ghawken): Access reports a closed door as
+  `close`, but the check compared against `closed`, so a door that had been opened and shut fell
+  through to the timeout and sent a redundant lock command, logged as "no door-open detected".
+  Only affects doors that have a position sensor.
+- **Install failed on Intel Macs** (Ghawken): `cryptography` 49+ ships no Intel macOS wheels,
+  so pip tried to build it from source (needs Rust). Capped below 49 on Intel Macs only; Apple
+  silicon is unaffected.
+
+**Tests**: 73 pass (35 from PR #3 + 38 new, covering every fix above). Run against the
+pre-fix code, 28 of the 38 new ones fail (the other 10 guard behaviour that must not change).
+The earlier startup-retry (59), feed-health and WebSocket/doorbell suites still pass.
+
+Not taken yet, held for discussion - see ROADMAP.md.
 
 ## [3.12.26] - "Event feed disconnected" warnings fired on routine reconnects
 

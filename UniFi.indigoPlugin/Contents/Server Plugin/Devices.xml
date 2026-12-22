@@ -34,6 +34,9 @@
 			<Field id="enableProtect" type="checkbox" defaultValue="true">
 				<Label>Enable UniFi Protect:</Label>
 			</Field>
+			<Field id="label_protect_help" type="label" fontSize="small" alignWithControl="true">
+				<Label>Protect on a separate NVR is set up as a second Controller device with Network unticked.</Label>
+			</Field>
 			<Field id="enableAccess" type="checkbox" defaultValue="false">
 				<Label>Enable UniFi Access:</Label>
 			</Field>
@@ -47,7 +50,10 @@
 				<Label>Network and Protect share a SINGLE key from the unified Integrations page:&#10;Settings → Control Plane → Integrations (or visit https://[controller-ip]/network/default/integrations/).&#10;&#10;UniFi Access uses a SEPARATE token, generated inside the UniFi Access application itself (look for an API Token / Integrations menu within Access). The Access API runs on a different port (12445 by default) with Bearer authentication.</Label>
 			</Field>
 			<Field id="networkApiKey" type="textfield" secure="true">
-				<Label>Network/Protect API Key:</Label>
+				<Label>Network / Protect Key:</Label>
+			</Field>
+			<Field id="label_key_help" type="label" fontSize="small" alignWithControl="true">
+				<Label>One key serves both. A Protect-only controller takes the NVR's own key.</Label>
 			</Field>
 			<Field id="accessApiKey" type="textfield" secure="true" visibleBindingId="enableAccess" visibleBindingValue="true">
 				<Label>Access API Token:</Label>
@@ -63,7 +69,7 @@
 				<Label>═══ Legacy Username/Password (bridge) ═══</Label>
 			</Field>
 			<Field id="label_legacy_help" type="label" fontSize="small" fontColor="darkgray">
-				<Label>Required for endpoints not yet exposed by the official Integration API:&#10;• Network: PoE port mode toggle, client block/unblock, rich device stats&#10;• Drive (UNAS): all functionality&#10;&#10;Use a LOCAL-ONLY admin account (Settings → Admins → Create New, tick 'Restrict to local access only'). Do NOT use a UI.com cloud account or one with MFA.</Label>
+				<Label>Required for endpoints not yet exposed by the official Integration API:&#10;• Network: PoE port mode toggle, client block/unblock, rich device stats&#10;• Protect: package camera detection (needs this login on the NVR too)&#10;• Drive (UNAS): all functionality&#10;&#10;Use a LOCAL-ONLY admin account (Settings → Admins → Create New, tick 'Restrict to local access only'). Do NOT use a UI.com cloud account or one with MFA.</Label>
 			</Field>
 			<Field id="legacyUsername" type="textfield">
 				<Label>Local Admin Username:</Label>
@@ -119,40 +125,40 @@
 			</Field>
 
 			<!-- ===================== Randomised Client Purge ===================== -->
-			<Field id="sep_purge" type="separator"/>
-			<Field id="label_purge" type="label">
+			<Field id="sep_purge" type="separator" visibleBindingId="enableNetwork" visibleBindingValue="true"/>
+			<Field id="label_purge" type="label" visibleBindingId="enableNetwork" visibleBindingValue="true">
 				<Label>═══ Randomised Client Purge ═══</Label>
 			</Field>
-			<Field id="label_purge_help" type="label" fontSize="small" fontColor="darkgray">
+			<Field id="label_purge_help" type="label" fontSize="small" fontColor="darkgray" visibleBindingId="enableNetwork" visibleBindingValue="true">
 				<Label>iPhones, Android phones, and Windows machines often use "private" (locally-administered, randomised) MAC addresses for privacy. These accumulate as visitors come and go. The purge can remove ones that haven't been seen for a while, both from Indigo and from UniFi itself.&#10;Run the "Purge Randomised Clients" action manually, or schedule it via an Indigo Time/Date trigger.</Label>
 			</Field>
-			<Field id="purgeMinAgeHours" type="textfield" defaultValue="24">
+			<Field id="purgeMinAgeHours" type="textfield" defaultValue="24" visibleBindingId="enableNetwork" visibleBindingValue="true">
 				<Label>Purge after (hours):</Label>
 				<Description>Minimum hours since the client was last seen before it qualifies for purge. Default 24.</Description>
 			</Field>
-			<Field id="purgeSkipNamed" type="checkbox" defaultValue="true">
+			<Field id="purgeSkipNamed" type="checkbox" defaultValue="true" visibleBindingId="enableNetwork" visibleBindingValue="true">
 				<Label>Skip if UniFi has a custom name:</Label>
 				<Description>Don't purge clients that have a custom name, hostname override, or user note set in UniFi.</Description>
 			</Field>
-			<Field id="purgeSkipMetadata" type="checkbox" defaultValue="true">
+			<Field id="purgeSkipMetadata" type="checkbox" defaultValue="true" visibleBindingId="enableNetwork" visibleBindingValue="true">
 				<Label>Skip if has fixed IP or user group:</Label>
 				<Description>Don't purge clients with a fixed-IP reservation, user group assignment, or device-type override in UniFi.</Description>
 			</Field>
-			<Field id="purgeSkipIndigoDevice" type="checkbox" defaultValue="true">
+			<Field id="purgeSkipIndigoDevice" type="checkbox" defaultValue="true" visibleBindingId="enableNetwork" visibleBindingValue="true">
 				<Label>Skip if an Indigo device exists:</Label>
 				<Description>Don't purge a client that's represented by an Indigo device (the user has explicitly added it).</Description>
 			</Field>
-			<Field id="purgeDryRun" type="checkbox" defaultValue="false">
+			<Field id="purgeDryRun" type="checkbox" defaultValue="false" visibleBindingId="enableNetwork" visibleBindingValue="true">
 				<Label>Dry run (preview only):</Label>
 				<Description>When ticked, the purge action only logs what it WOULD remove without actually doing anything. Useful for testing the threshold.</Description>
 			</Field>
 
 			<!-- ===================== Auto-Create Clients ===================== -->
-			<Field id="sep_autocreate" type="separator"/>
-			<Field id="label_autocreate" type="label">
+			<Field id="sep_autocreate" type="separator" visibleBindingId="enableNetwork" visibleBindingValue="true"/>
+			<Field id="label_autocreate" type="label" visibleBindingId="enableNetwork" visibleBindingValue="true">
 				<Label>═══ Auto-Create Clients ═══</Label>
 			</Field>
-			<Field id="label_autocreate_help" type="label" fontSize="small" fontColor="darkgray">
+			<Field id="label_autocreate_help" type="label" fontSize="small" fontColor="darkgray" visibleBindingId="enableNetwork" visibleBindingValue="true">
 				<Label>When enabled, a new Indigo device is created automatically the moment UniFi reports a brand-new client connecting - no need to run "Create Unknown Clients" yourself. Respects the same "previously deleted" list as the manual discovery actions, so deleting a client device here won't bring it straight back.</Label>
 			</Field>
 			<Field id="autoCreateClients" type="checkbox" defaultValue="false" visibleBindingId="enableNetwork" visibleBindingValue="true">
@@ -177,6 +183,10 @@
 			<Field id="deviceNameSuffix" type="textfield" defaultValue="">
 				<Label>Device name suffix:</Label>
 			</Field>
+			<Field id="createFolderId" type="menu" defaultValue="0">
+				<Label>Create in folder:</Label>
+				<List class="self" method="getDeviceFolderList"/>
+			</Field>
 			<Field id="createCamerasButton" type="button" visibleBindingId="enableProtect" visibleBindingValue="true">
 				<Label>Cameras:</Label>
 				<Title>Discover and Create Cameras</Title>
@@ -196,6 +206,9 @@
 				<Label>Access Doors:</Label>
 				<Title>Discover and Create Doors</Title>
 				<CallbackMethod>createAccessDoors</CallbackMethod>
+			</Field>
+			<Field id="createResult" type="textfield" readonly="YES">
+				<Label>Last result:</Label>
 			</Field>
 		</ConfigUI>
 		<States>

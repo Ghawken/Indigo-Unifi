@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 # UniFi Plugin for Indigo Domotics
 # Author: Durosity
-# Version: 3.14.5
+# Version: 3.14.6
 #
 # Architecture:
 #   - Network:  Official Integration API (X-API-KEY) where possible,
@@ -39,7 +39,7 @@ from http.cookiejar import CookieJar
 # Constants
 # ============================================================================
 
-PLUGIN_VERSION       = "3.14.5"
+PLUGIN_VERSION       = "3.14.6"
 
 # Default ports
 DEFAULT_HTTPS_PORT   = 443
@@ -73,10 +73,18 @@ WS_RECONNECT_INITIAL_SEC     = 5
 WS_RECONNECT_MAX_SEC         = 300
 WS_RECONNECT_BACKOFF_FACTOR  = 2
 
-# Protect closes its event/device subscriptions on its own every minute or two
-# and we reconnect within a second or so. That's routine, not an outage, so the
-# events feed only counts as DOWN (eventFeedLive False, motion/detection states
-# cleared, a warning logged) once it has been gone longer than this.
+# Dynamic-list option ids. Indigo rejects an empty option id ("UI dynamic list
+# function returned illegal ID string (ignoring)"), so the "Any ..." choice in
+# trigger menus and the "(none found ...)" placeholder in device menus need real
+# ids of their own. (Ghawken, PR #1.)
+LIST_ID_ANY  = "any"
+LIST_ID_NONE = "none"
+
+# A dropped events socket is usually back within a second or two (a brief network
+# blip, or - before 3.12.28 - Protect closing the socket in response to our
+# unmasked ping, roughly once a minute). That isn't an outage, so the events feed
+# only counts as DOWN (eventFeedLive False, motion/detection states cleared, a
+# warning logged) once it has been gone longer than this.
 EVENT_FEED_GRACE_SEC         = 30
 
 # If a service (Protect, Access) or a whole controller (UNAS, or the main
@@ -171,6 +179,19 @@ class UnifiNotFoundError(Exception):
 
 class UnifiAPIError(Exception):
     """Generic API failure."""
+
+
+def _no_protect_text(address):
+    """Shared wording for "an HTML page answered where Protect should be" (no trailing stop)."""
+    return (f"No Protect answered at {address} (got a web page). If Protect runs on a "
+            f"separate NVR, untick it here and add a second Controller device for the NVR")
+
+
+class UnifiNoProtectError(UnifiAPIError):
+    """The address answered, but not with JSON (an HTML page or an empty body):
+    no Protect application is running there (e.g. Protect lives on a separate NVR).
+    A UnifiAPIError subclass, so every existing handler still treats it as
+    "unavailable" and keeps retrying."""
 
 
 # Everything a startup/connect attempt can reasonably raise when a service simply
@@ -1330,7 +1351,16 @@ class UnifiProtectAPI:
         try:
             response = self.opener.open(req, timeout=timeout)
             payload  = response.read().decode("utf-8")
-            return json.loads(payload) if payload else {}
+            if not payload.strip():
+                # An empty body (a 204, or a camera with no streams) is {}.
+                return {}
+            try:
+                return json.loads(payload)
+            except json.JSONDecodeError:
+                if payload.lstrip()[:1] == "<":
+                    raise UnifiNoProtectError(
+                        "no Protect application answered at this address (got an HTML page)")
+                raise
         except urllib.error.HTTPError as e:
             err_body = _decode_error_body(e)
             if e.code in (401, 403):
@@ -1701,11 +1731,24 @@ class UnifiProtectAPI:
         return self._request("PATCH", f"{self.BASE_PATH}/cameras/{camera_id}", data=settings)
 
     def reboot_camera(self, camera_id):
-        """Reboot a camera via the integration action endpoint."""
-        return self._request("POST", f"{self.BASE_PATH}/cameras/{camera_id}/reboot")
+        """Reboot a camera.
+
+        The official integration API has no reboot endpoint - POSTing to
+        /cameras/{id}/reboot there answers 404 "Entity 'endpoint' not found"
+        (checked live by simons-plugins, issue #2). The Protect web UI reboots
+        a camera through the legacy API's POST /cameras/{id}/reboot, so use
+        that when the legacy login is configured.
+
+        Confirmed on a live camera: the action runs without error and the
+        camera restarts."""
+        if not (self.username and self.password):
+            raise UnifiAPIError(
+                "Reboot Camera needs the Protect legacy login (username and password "
+                "on the Controller): the official API has no camera reboot endpoint.")
+        return self._legacy_request("POST", f"{self.LEGACY_BASE_PATH}/cameras/{camera_id}/reboot")
 
     def get_camera_snapshot_url(self, camera_id):
-        """Build a snapshot URL (fetch it with the X-API-KEY header, like every other call)."""
+        """Build a snapshot URL. Fetch it with an X-API-KEY header (not Bearer - that gets a 401)."""
         return f"{self.base_url}{self.BASE_PATH}/cameras/{camera_id}/snapshot"
 
     # ------------------------------------------------------------------
@@ -2333,13 +2376,13 @@ class UnifiDriveSSH:
         client = self._connect()
         try:
             stdin, stdout, stderr = client.exec_command(command, timeout=timeout)
-            # recv_exit_status() has no timeout of its own: on a hung
-            # command or dead connection it waits forever, freezing
-            # whichever thread called it (the polling thread for status
-            # checks).
+            # recv_exit_status() has no timeout of its own: on a hung command or a
+            # dead connection it waits forever, freezing whichever thread called it
+            # - the polling thread, for the UNAS status checks, which silently
+            # stopped every polled update. exec_command's timeout only covers reads.
             if not stdout.channel.status_event.wait(timeout):
                 stdout.channel.close()
-                self.close()
+                self.close()          # drop the wedged connection; the next call reconnects
                 raise UnifiSSHError(f"SSH command timed out after {timeout}s: {command}")
             exit_code = stdout.channel.recv_exit_status()
             out = stdout.read().decode("utf-8", errors="replace")
@@ -2898,14 +2941,15 @@ class UnifiWebSocket:
             if payload is None:
                 # The server sent a proper WebSocket close frame - it ended
                 # this connection deliberately, not a failure on either
-                # side. Observed in practice on Protect's "devices"
-                # subscription specifically, recurring every ~1-2 minutes
-                # with no preceding error of any kind - looks like a
-                # deliberate server-side policy for that endpoint (a max
-                # connection lifetime, resource cycling, or similar), not
-                # anything wrong with us. Previously this returned with no
-                # logging at all, indistinguishable from a real failure
-                # without exactly this kind of log correlation exercise.
+                # side. NOTE: before 3.12.28 this was seen on Protect's
+                # subscriptions every ~1-2 minutes with no preceding error and
+                # was assumed to be a server-side policy (max connection
+                # lifetime or similar). It wasn't: our keepalive ping was sent
+                # UNMASKED, which RFC 6455 forbids for clients, and Protect
+                # answered it with a close frame (code 1002). Pings are masked
+                # now (see _send_control), so a close frame here should mean
+                # something genuinely happened - Protect restarting, for
+                # instance - and not a routine once-a-minute cycle.
                 # self._clean_close tells _loop not to apply the backoff
                 # meant for genuine connectivity problems - there's no
                 # reason to delay reconnecting just because the server
@@ -2983,12 +3027,18 @@ class UnifiWebSocket:
         """Send a control frame (ping 0x9 / pong 0xA).
 
         RFC 6455 5.1: every frame a client sends MUST be masked, and a
-        server MUST close the connection on receiving an unmasked one.
+        server may close the connection on receiving an unmasked one.
         Earlier versions sent pings/pongs unmasked, so the first keepalive
-        (or the first reply to a server ping) could get the connection
-        closed - a likely cause of the periodic "clean close" reconnects
-        seen on Protect's sockets. RFC 6455 5.5: control frame payloads
-        are at most 125 bytes, so no extended length is ever needed."""
+        (or the first reply to a server ping) got the connection closed -
+        which is what produced the "Protect closes the subscription every
+        minute or two" reconnects this class used to work around: Protect
+        answers an unmasked ping with a close frame (code 1002), and answers
+        a masked one with a pong. RFC 6455 5.5: control frame payloads are
+        at most 125 bytes, so no extended length is ever needed.
+
+        Found independently by Ghawken (PR #1) and simons-plugins (issue #2,
+        verified against a live Protect); reproduced against a strict
+        reference server before fixing."""
         payload  = (payload or b"")[:125]
         mask_key = os.urandom(4)
         masked   = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
@@ -3046,6 +3096,9 @@ class Plugin(indigo.PluginBase):
 
         # Track deleted client MACs to prevent auto-recreation
         self.deleted_clients   = set(pluginPrefs.get("deletedClients", []))
+
+        # Device folder ids already warned about as gone (warn once, not per device)
+        self._warned_missing_folders = set()
 
         self.polling_thread    = None
         self.stop_polling      = False
@@ -3340,11 +3393,16 @@ class Plugin(indigo.PluginBase):
         for trigger in indigo.triggers.iter("self"):
             if trigger.pluginTypeId != event_id:
                 continue
+            # indigo.trigger.execute() runs a trigger even if it's disabled
+            # (checked on Indigo 2026.1 by simons-plugins, issue #2) - so a
+            # disabled trigger has to be skipped here.
+            if not trigger.enabled:
+                continue
             # Support both 'device' and 'deviceId' field names for compatibility
             device_filter = trigger.pluginProps.get("device", "") or \
                             trigger.pluginProps.get("deviceId", "")
-            # "any" = "Any device" (empty too: triggers saved by versions
-            # before 3.12.18, whose "Any" option had an empty id)
+            # "any" = "Any device" ("" too: triggers saved by versions before
+            # 3.12.28, whose "Any" option had an empty id, must keep working)
             if device_filter in ("", LIST_ID_ANY) or device_filter == str(device.id):
                 if self._debug:
                     self.logger.debug(f"Firing trigger '{trigger.name}' for {device.name}")
@@ -3578,9 +3636,15 @@ class Plugin(indigo.PluginBase):
                     # Protect is optional, so the rest of this controller carries
                     # on - and we keep trying in the background rather than
                     # leaving every camera offline until a manual reload.
-                    self.logger.warning(
-                        f"{dev.name}: Protect API unavailable: {detail} - "
-                        f"will keep retrying in the background")
+                    if isinstance(detail, UnifiNoProtectError):
+                        # Logged once here; the retry loop only logs at debug.
+                        self.logger.warning(
+                            f"{dev.name}: {_no_protect_text(address)}; otherwise it may still "
+                            f"be starting. Retrying in the background.")
+                    else:
+                        self.logger.warning(
+                            f"{dev.name}: Protect API unavailable: {detail} - "
+                            f"will keep retrying in the background")
                     self._schedule_service_retry(controller, "protect", protect_cfg)
             elif enable_protect:
                 self.logger.warning(f"{dev.name}: Protect enabled but no API key configured")
@@ -5065,6 +5129,10 @@ class Plugin(indigo.PluginBase):
 
             # Access reports a closed door as "close"; "closed" kept too.
             door_state = dev.states.get("doorState", "none")
+            # Access reports a closed door as "close" ("closed" kept too). Comparing
+            # against "closed" alone meant a door that had been opened and shut was
+            # never recognised as shut, so this fell through to the timeout and
+            # sent a redundant lock_now (logged as "no door-open detected").
             if door_state == "close":
                 door_state = "closed"
 
@@ -5114,12 +5182,14 @@ class Plugin(indigo.PluginBase):
         if connected:
             controller["event_feed_last_up"] = now
         last_up = controller.get("event_feed_last_up")
-        # Protect closes these subscriptions deliberately every minute or two
-        # (see UnifiWebSocket._read_frames) and we're back within a second or
-        # two. That routine reconnect is not an outage: treating it as one made
-        # eventFeedLive flap, cleared motion/detection states mid-event, and (in
-        # 3.12.23-3.12.25) logged a warning every minute. Only call the feed down
-        # once it has been gone for longer than EVENT_FEED_GRACE_SEC.
+        # A momentary drop (the events socket reconnecting within a second or
+        # two) is not an outage. Treating it as one made eventFeedLive flap,
+        # cleared motion/detection states mid-event, and (in 3.12.23-3.12.25)
+        # logged a warning every minute - the cause of those routine drops was
+        # our unmasked keepalive ping (fixed in 3.12.28, see
+        # UnifiWebSocket._send_control), but brief blips can still happen, so
+        # only call the feed down once it has been gone for longer than
+        # EVENT_FEED_GRACE_SEC.
         is_live = connected or (last_up is not None and now - last_up < EVENT_FEED_GRACE_SEC)
 
         # One line when the feed goes down for real and one when it recovers
@@ -7871,6 +7941,8 @@ class Plugin(indigo.PluginBase):
             net_key     = valuesDict.get("networkApiKey", "").strip()
             # Protect uses the same key as Network (unified Integrations page)
             protect_key = net_key
+            # Checkbox values arrive as bool, or as "true"/"false" strings
+            protect_enabled = str(valuesDict.get("enableProtect", True)).lower() not in ("false", "0", "")
             # Access uses a separate token generated inside the Access app itself
             access_key  = valuesDict.get("accessApiKey", "").strip()
             user        = valuesDict.get("legacyUsername", "").strip()
@@ -7936,6 +8008,13 @@ class Plugin(indigo.PluginBase):
                             )
                 except UnifiAuthError as e:
                     self.logger.error(f"✗ Protect API: auth failed - {e}")
+                except UnifiNoProtectError:
+                    if protect_enabled:
+                        self.logger.warning(f"✗ Protect API: {_no_protect_text(address)}.")
+                    else:
+                        # Already unticked: do not tell the user to untick it.
+                        self.logger.warning(
+                            f"✗ Protect API: No Protect answered at {address} (got a web page).")
                 except Exception as e:
                     self.logger.warning(f"✗ Protect API: {e}")
             else:
@@ -8032,8 +8111,21 @@ class Plugin(indigo.PluginBase):
             out.append((str(d.id), d.name))
         return out
 
+    # Fields the dialog writes back that must not restart the controller.
+    _NO_RESTART_PROPS = ("createFolderId", "createResult")
+
+    def didDeviceCommPropertyChange(self, origDev, newDev):
+        if origDev.deviceTypeId != "unifiController":
+            return super().didDeviceCommPropertyChange(origDev, newDev)
+
+        def _relevant(dev):
+            return {k: v for k, v in dict(dev.pluginProps).items()
+                    if k not in self._NO_RESTART_PROPS}
+        return _relevant(origDev) != _relevant(newDev)
+
     # Device types whose config has a menu that shows a "(none found ...)"
     # placeholder when there's nothing to pick: type id -> (field id, label)
+    # (Ghawken, PR #1; extended with the Matter Node / Thread Border Router types)
     _PICK_REQUIRED = {
         "protectPackageCamera": ("parentCameraId", "parent camera"),
         "firewallPolicy":       ("policyId",       "firewall policy"),
@@ -8046,9 +8138,12 @@ class Plugin(indigo.PluginBase):
     }
 
     def validateDeviceConfigUi(self, valuesDict, typeId, devId):
-        """Refuse to save a device whose required menu is still on the
-        "(none found ...)" placeholder - otherwise its id would be stored
-        and used as if it were a real UniFi object id."""
+        if typeId == "unifiController":
+            # The last-result text is display only; do not save it into pluginProps.
+            valuesDict["createResult"] = ""
+        # Refuse to save a device whose required menu is still on the
+        # "(none found ...)" placeholder - otherwise its id would be stored and
+        # used as if it were a real UniFi object id.
         if typeId == "accessDoor" and valuesDict.get("doorUse") == "gate":
             try:
                 ok = 1 <= float(valuesDict.get("gateTravelSec") or GATE_TRAVEL_DEFAULT_SEC) <= 600
@@ -8066,6 +8161,13 @@ class Plugin(indigo.PluginBase):
                 errors[field_id] = f"Pick a {label} - pick the controller first if the list is empty."
                 return (False, valuesDict, errors)
         return (True, valuesDict)
+
+    def getDeviceFolderList(self, filter="", valuesDict=None, typeId="", targetId=0):
+        """Device folders for the controller's "Create in folder" menu; "0" = top level."""
+        out = [("0", "(top level)")]
+        for f in sorted(indigo.devices.folders, key=lambda f: f.name.lower()):
+            out.append((str(f.id), f.name))
+        return out
 
     def getDriveControllerList(self, filter="", valuesDict=None, typeId="", targetId=0):
         """Return list of UNAS Drive controller devices."""
@@ -8349,8 +8451,73 @@ class Plugin(indigo.PluginBase):
         suffix = (valuesDict.get("deviceNameSuffix", "") or "") if valuesDict else ""
         return f"{prefix}{base_name}{suffix}"
 
+    def _folder_for(self, valuesDict, controller_id):
+        """Device folder id (0 = top level) that new devices of this controller go in.
+
+        The config dialog's current "Create in folder" value wins when the
+        dialog supplied one (so the buttons work before Save); otherwise
+        (actions, menus, auto-create) the controller device's saved prop is used.
+        """
+        if valuesDict is not None and "createFolderId" in valuesDict:
+            raw = valuesDict["createFolderId"]
+        else:
+            try:
+                raw = indigo.devices[int(controller_id)].pluginProps.get("createFolderId", "0")
+            except Exception as e:
+                self.logger.warning(f"Could not read the folder setting of controller {controller_id} "
+                                    f"({e}); creating devices at top level")
+                return 0
+        return self._resolve_device_folder(raw)
+
+    def _resolve_device_folder(self, raw):
+        """Return a device folder id that exists, or 0 (top level).
+
+        A folder that no longer exists (KeyError) falls back to top level with
+        one warning per folder id. Any other lookup failure also falls back,
+        but with a different message, and is not remembered, so it is
+        reported again next time rather than being mistaken for "deleted".
+        """
+        try:
+            folder_id = int(raw or 0)
+        except (TypeError, ValueError):
+            self.logger.warning(f"Ignoring invalid folder setting {raw!r}; creating devices at top level")
+            return 0
+        if folder_id <= 0:
+            return 0
+        try:
+            indigo.devices.folders[folder_id]
+            return folder_id
+        except KeyError:
+            if folder_id not in self._warned_missing_folders:
+                self._warned_missing_folders.add(folder_id)
+                self.logger.warning(f"Device folder {folder_id} no longer exists; "
+                                    f"creating devices at top level. Pick a folder again in the controller settings.")
+        except Exception as e:
+            self.logger.warning(f"Could not look up device folder {folder_id} ({e}); "
+                                f"creating devices at top level this time")
+        return 0
+
+    def _set_create_result(self, valuesDict, created, total, folder_id, noun):
+        """Show the outcome of a Create button in the dialog's read-only result field."""
+        if folder_id:
+            try:
+                where = f"folder {indigo.devices.folders[folder_id].name}"
+            except Exception:
+                where = f"folder {folder_id}"
+        else:
+            where = "top level"
+        self._set_create_message(
+            valuesDict, f"{created} {noun} created, {total - created} skipped (already exist or see log), in {where}")
+
+    def _set_create_message(self, valuesDict, text):
+        # Only the config dialog carries this field; actions and menus have no result field to fill.
+        if valuesDict is not None and "createResult" in valuesDict:
+            valuesDict["createResult"] = text
+
     def _create_or_skip(self, name, type_id, props, folder=None):
-        """Create a device if not already present (matched by props), return new device."""
+        """Create a device if not already present (matched by props), return new device.
+
+        folder is a device folder id (0/None = top level), as returned by _folder_for."""
         # Test for an existing device with the same key prop
         key_pairs = []
         if "cameraId" in props:
@@ -8426,11 +8593,7 @@ class Plugin(indigo.PluginBase):
             props       = props,
         )
         if folder:
-            try:
-                folder_id = indigo.devices.folder.create(folder).id if folder not in indigo.devices.folders else indigo.devices.folders[folder].id
-                kwargs["folder"] = folder_id
-            except Exception:
-                pass
+            kwargs["folder"] = folder
 
         # Never let a single bad create (a name collision this check
         # somehow missed, a race with another process, anything else)
@@ -8458,9 +8621,11 @@ class Plugin(indigo.PluginBase):
             controller    = self.controllers.get(controller_id)
             if not controller or "protect_api" not in controller:
                 self.logger.error("Cannot discover cameras: Protect not connected on controller")
+                self._set_create_message(valuesDict, "Cannot create cameras: Protect is not connected")
                 return valuesDict
             cameras = controller["protect_api"].get_cameras()
             created = 0
+            folder_id = self._folder_for(valuesDict, controller_id)
             for cam in cameras:
                 name = cam.get("name") or cam.get("marketName") or "Camera"
                 props = {
@@ -8469,13 +8634,15 @@ class Plugin(indigo.PluginBase):
                     "cameraName":   name,
                 }
                 full_name = self._affix_name(name, valuesDict)
-                new_dev = self._create_or_skip(full_name, "protectCamera", props)
+                new_dev = self._create_or_skip(full_name, "protectCamera", props, folder=folder_id)
                 if new_dev:
                     created += 1
                     self.logger.info(f"Created camera device: {new_dev.name}")
             self.logger.info(f"Camera discovery: {created} new device(s) created, {len(cameras)} total")
+            self._set_create_result(valuesDict, created, len(cameras), folder_id, "camera(s)")
         except Exception as e:
             self.logger.error(f"Error discovering cameras: {e}")
+            self._set_create_message(valuesDict, f"Error creating cameras: {e}")
             if self._debug:
                 self.logger.error(traceback.format_exc())
         self.createPackageCameraDevices(valuesDict, "protectPackageCamera", controller_id)
@@ -8487,9 +8654,11 @@ class Plugin(indigo.PluginBase):
             controller    = self.controllers.get(controller_id)
             if not controller or "protect_api" not in controller:
                 self.logger.error("Cannot discover sensors: Protect not connected")
+                self._set_create_message(valuesDict, "Cannot create sensors: Protect is not connected")
                 return valuesDict
             sensors = controller["protect_api"].get_sensors()
             created = 0
+            folder_id = self._folder_for(valuesDict, controller_id)
             for s in sensors:
                 name = s.get("name") or "Sensor"
                 props = {
@@ -8498,13 +8667,15 @@ class Plugin(indigo.PluginBase):
                     "sensorName":   name,
                 }
                 full_name = self._affix_name(name, valuesDict)
-                new_dev = self._create_or_skip(full_name, "protectSensor", props)
+                new_dev = self._create_or_skip(full_name, "protectSensor", props, folder=folder_id)
                 if new_dev:
                     created += 1
                     self.logger.info(f"Created sensor device: {new_dev.name}")
             self.logger.info(f"Sensor discovery: {created} new device(s) created, {len(sensors)} total")
+            self._set_create_result(valuesDict, created, len(sensors), folder_id, "sensor(s)")
         except Exception as e:
             self.logger.error(f"Error discovering sensors: {e}")
+            self._set_create_message(valuesDict, f"Error creating sensors: {e}")
         return valuesDict
 
     def createNetworkDevices(self, valuesDict, typeId, devId):
@@ -8513,9 +8684,11 @@ class Plugin(indigo.PluginBase):
             controller    = self.controllers.get(controller_id)
             if not controller or "network_api" not in controller:
                 self.logger.error("Cannot discover network devices: Network not connected")
+                self._set_create_message(valuesDict, "Cannot create network devices: Network is not connected")
                 return valuesDict
             devices = controller["network_api"].get_devices()
             created = 0
+            folder_id = self._folder_for(valuesDict, controller_id)
             for d in devices:
                 name = d.get("name") or d.get("model") or d.get("mac")
                 props = {
@@ -8524,13 +8697,15 @@ class Plugin(indigo.PluginBase):
                     "deviceName":   name,
                 }
                 full_name = self._affix_name(name, valuesDict)
-                new_dev = self._create_or_skip(full_name, "networkDevice", props)
+                new_dev = self._create_or_skip(full_name, "networkDevice", props, folder=folder_id)
                 if new_dev:
                     created += 1
                     self.logger.info(f"Created network device: {new_dev.name}")
             self.logger.info(f"Network discovery: {created} new device(s) created, {len(devices)} total")
+            self._set_create_result(valuesDict, created, len(devices), folder_id, "network device(s)")
         except Exception as e:
             self.logger.error(f"Error discovering network devices: {e}")
+            self._set_create_message(valuesDict, f"Error creating network devices: {e}")
         return valuesDict
 
     def createFirewallPolicyDevices(self, valuesDict, typeId, devId):
@@ -8547,6 +8722,7 @@ class Plugin(indigo.PluginBase):
             policies = [p for p in controller["network_api"].get_firewall_policies()
                         if not p.get("predefined", False)]
             created = 0
+            folder_id = self._folder_for(valuesDict, controller_id)
             for p in policies:
                 name = p.get("name") or p.get("_id")
                 props = {
@@ -8554,7 +8730,7 @@ class Plugin(indigo.PluginBase):
                     "policyId":     p.get("_id", ""),
                 }
                 full_name = self._affix_name(name, valuesDict)
-                new_dev = self._create_or_skip(full_name, "firewallPolicy", props)
+                new_dev = self._create_or_skip(full_name, "firewallPolicy", props, folder=folder_id)
                 if new_dev:
                     created += 1
                     self.logger.info(f"Created firewall policy device: {new_dev.name}")
@@ -8574,6 +8750,7 @@ class Plugin(indigo.PluginBase):
                 return valuesDict
             routes = controller["network_api"].get_traffic_routes()
             created = 0
+            folder_id = self._folder_for(valuesDict, controller_id)
             for r in routes:
                 name = r.get("description") or r.get("_id")
                 props = {
@@ -8581,7 +8758,7 @@ class Plugin(indigo.PluginBase):
                     "routeId":      r.get("_id", ""),
                 }
                 full_name = self._affix_name(name, valuesDict)
-                new_dev = self._create_or_skip(full_name, "trafficRoute", props)
+                new_dev = self._create_or_skip(full_name, "trafficRoute", props, folder=folder_id)
                 if new_dev:
                     created += 1
                     self.logger.info(f"Created traffic route device: {new_dev.name}")
@@ -8600,6 +8777,7 @@ class Plugin(indigo.PluginBase):
                 return valuesDict
             forwards = controller["network_api"].get_port_forwards()
             created = 0
+            folder_id = self._folder_for(valuesDict, controller_id)
             for f in forwards:
                 name = f.get("name") or f.get("_id")
                 props = {
@@ -8607,7 +8785,7 @@ class Plugin(indigo.PluginBase):
                     "forwardId":    f.get("_id", ""),
                 }
                 full_name = self._affix_name(name, valuesDict)
-                new_dev = self._create_or_skip(full_name, "portForward", props)
+                new_dev = self._create_or_skip(full_name, "portForward", props, folder=folder_id)
                 if new_dev:
                     created += 1
                     self.logger.info(f"Created port forward device: {new_dev.name}")
@@ -8626,6 +8804,7 @@ class Plugin(indigo.PluginBase):
                 return valuesDict
             wlans = controller["network_api"].get_wlans()
             created = 0
+            folder_id = self._folder_for(valuesDict, controller_id)
             for w in wlans:
                 name = w.get("name") or w.get("_id")
                 props = {
@@ -8633,7 +8812,7 @@ class Plugin(indigo.PluginBase):
                     "wlanId":       w.get("_id", ""),
                 }
                 full_name = self._affix_name(name, valuesDict)
-                new_dev = self._create_or_skip(full_name, "wlanDevice", props)
+                new_dev = self._create_or_skip(full_name, "wlanDevice", props, folder=folder_id)
                 if new_dev:
                     created += 1
                     self.logger.info(f"Created WLAN device: {new_dev.name}")
@@ -8655,6 +8834,7 @@ class Plugin(indigo.PluginBase):
                 return valuesDict
             nodes = controller["network_api"].get_matter_nodes()
             created = 0
+            folder_id = self._folder_for(valuesDict, controller_id)
             for n in nodes:
                 node_id = str(n.get("node_id", ""))
                 if not node_id:
@@ -8665,7 +8845,7 @@ class Plugin(indigo.PluginBase):
                     "nodeId":       node_id,
                 }
                 full_name = self._affix_name(name, valuesDict)
-                new_dev = self._create_or_skip(full_name, "matterNode", props)
+                new_dev = self._create_or_skip(full_name, "matterNode", props, folder=folder_id)
                 if new_dev:
                     created += 1
                     self.logger.info(f"Created Matter node device: {new_dev.name}")
@@ -8686,6 +8866,7 @@ class Plugin(indigo.PluginBase):
                 return valuesDict
             routers = controller["network_api"].get_thread_border_routers()
             created = 0
+            folder_id = self._folder_for(valuesDict, controller_id)
             for br in routers:
                 mac = br.get("mac", "")
                 if not mac:
@@ -8696,7 +8877,7 @@ class Plugin(indigo.PluginBase):
                     "routerMac":    mac,
                 }
                 full_name = self._affix_name(name, valuesDict)
-                new_dev = self._create_or_skip(full_name, "threadBorderRouter", props)
+                new_dev = self._create_or_skip(full_name, "threadBorderRouter", props, folder=folder_id)
                 if new_dev:
                     created += 1
                     self.logger.info(f"Created Thread border router device: {new_dev.name}")
@@ -8718,6 +8899,7 @@ class Plugin(indigo.PluginBase):
                 return valuesDict
             profiles = controller["protect_api"].get_alarm_profiles()
             created = 0
+            folder_id = self._folder_for(valuesDict, controller_id)
             for p in profiles:
                 if not isinstance(p, dict):
                     continue
@@ -8728,7 +8910,7 @@ class Plugin(indigo.PluginBase):
                     "armProfileId": profile_id,
                 }
                 full_name = self._affix_name(name, valuesDict)
-                new_dev = self._create_or_skip(full_name, "alarmProfile", props)
+                new_dev = self._create_or_skip(full_name, "alarmProfile", props, folder=folder_id)
                 if new_dev:
                     created += 1
                     self.logger.info(f"Created alarm profile device: {new_dev.name}")
@@ -8763,15 +8945,12 @@ class Plugin(indigo.PluginBase):
             bootstrap = controller["protect_api"].get_bootstrap_raw() or {}
             bootstrap_cams = {c.get("id"): c for c in (bootstrap.get("cameras") or []) if isinstance(c, dict)}
             if not bootstrap_cams:
-                self.logger.info(
-                    "Package camera discovery: no legacy bootstrap data available, so there's "
-                    "no way to confirm which cameras actually have a package lens - nothing "
-                    "created automatically. Create a Package Camera device manually and pick "
-                    "the parent camera yourself instead.")
+                self.logger.info("Package cameras: skipped. Detecting a package lens needs the local admin login.")
                 return valuesDict
 
             created = 0
             checked = 0
+            folder_id = self._folder_for(valuesDict, controller_id)
             for d in indigo.devices.iter("self.protectCamera"):
                 if d.pluginProps.get("controllerId") != str(controller_id):
                     continue
@@ -8785,7 +8964,7 @@ class Plugin(indigo.PluginBase):
                     "parentCameraId": str(d.id),
                 }
                 full_name = self._affix_name(f"{d.name} Package", valuesDict)
-                new_dev = self._create_or_skip(full_name, "protectPackageCamera", props)
+                new_dev = self._create_or_skip(full_name, "protectPackageCamera", props, folder=folder_id)
                 if new_dev:
                     created += 1
                     self.logger.info(f"Created package camera device: {new_dev.name}")
@@ -8815,6 +8994,7 @@ class Plugin(indigo.PluginBase):
                 return valuesDict
             ports = d.get("port_table") or []
             created = 0
+            folder_id = self._folder_for(valuesDict, controller_id)
             for p in ports:
                 pidx     = p.get("port_idx")
                 pname    = p.get("name") or f"Port {pidx}"
@@ -8827,7 +9007,7 @@ class Plugin(indigo.PluginBase):
                 }
                 new_dev = self._create_or_skip(
                     self._affix_name(f"{parent.name} - {pname}", valuesDict),
-                    "unifiPort", props)
+                    "unifiPort", props, folder=folder_id)
                 if new_dev:
                     created += 1
             self.logger.info(f"Port discovery: {created} new device(s) created on {parent.name}")
@@ -8841,9 +9021,11 @@ class Plugin(indigo.PluginBase):
             controller    = self.controllers.get(controller_id)
             if not controller or "access_api" not in controller:
                 self.logger.error("Cannot discover doors: Access not connected")
+                self._set_create_message(valuesDict, "Cannot create doors: Access is not connected")
                 return valuesDict
             doors = controller["access_api"].get_doors()
             created = 0
+            folder_id = self._folder_for(valuesDict, controller_id)
             for door in doors:
                 name = door.get("name", "Door")
                 props = {
@@ -8861,13 +9043,15 @@ class Plugin(indigo.PluginBase):
                     # _update_door_states.
                     "IsLockSubType": True,
                 }
-                new_dev = self._create_or_skip(self._affix_name(name, valuesDict), "accessDoor", props)
+                new_dev = self._create_or_skip(self._affix_name(name, valuesDict), "accessDoor", props, folder=folder_id)
                 if new_dev:
                     created += 1
                     self.logger.info(f"Created door device: {new_dev.name}")
             self.logger.info(f"Door discovery: {created} new device(s) created, {len(doors)} total")
+            self._set_create_result(valuesDict, created, len(doors), folder_id, "door(s)")
         except Exception as e:
             self.logger.error(f"Error discovering doors: {e}")
+            self._set_create_message(valuesDict, f"Error creating doors: {e}")
         return valuesDict
 
     def createFanDevice(self, valuesDict, typeId, devId):
@@ -9430,9 +9614,8 @@ class Plugin(indigo.PluginBase):
 
             url = api.get_camera_snapshot_url(cam_id)
             req = urllib.request.Request(url, method="GET")
-            # Same header every other Protect Integration API call uses
-            # (see UnifiProtectAPI._request) - this one previously sent
-            # "Authorization: Bearer", which the API doesn't accept.
+            # The snapshot endpoint wants X-API-KEY, as _request sends; with a
+            # Bearer header it answers 401 (simons-plugins, issue #2; Ghawken, PR #1).
             req.add_header("X-API-KEY", api.api_key)
             with api.opener.open(req, timeout=30) as response:
                 data = response.read()
@@ -11337,7 +11520,8 @@ class Plugin(indigo.PluginBase):
             "clientMac":    mac,
             "clientName":   name,
         }
-        new_dev = self._create_or_skip(f"{name} (UniFi Client)", "clientDevice", props)
+        new_dev = self._create_or_skip(f"{name} (UniFi Client)", "clientDevice", props,
+                                       folder=self._folder_for(None, controller_id))
         if new_dev:
             controller = self.controllers.get(controller_id)
             if controller is not None and mac:
@@ -11356,6 +11540,16 @@ class Plugin(indigo.PluginBase):
                           for c in api.get_all_clients() + api.get_clients()}
         except Exception as e:
             self.logger.error(f"Could not list known clients: {e}")
+            return
+
+        # An empty list means the controller didn't tell us anything (an API
+        # error that came back as [], a controller still starting up) - NOT that
+        # every client has gone. Acting on it would delete every client device
+        # and add every MAC to the "don't re-create" list. (simons-plugins, issue #2.)
+        if not (known_macs - {""}):
+            self.logger.error(
+                "Client cleanup aborted: the controller returned no known clients at all "
+                "(an API error or a controller that's still starting?). Nothing was removed.")
             return
 
         removed = 0
