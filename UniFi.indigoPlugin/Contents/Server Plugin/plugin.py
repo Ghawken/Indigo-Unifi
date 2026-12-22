@@ -45,13 +45,6 @@ PLUGIN_VERSION       = "3.14.6"
 DEFAULT_HTTPS_PORT   = 443
 DEFAULT_ACCESS_PORT  = 12445  # UniFi Access developer API runs on its own port
 
-# Dynamic-list option ids. Indigo rejects an empty option id ("UI dynamic
-# list function returned illegal ID string (ignoring)"), so the "Any ..."
-# choice in trigger menus and the "(none found ...)" placeholder in device
-# menus need real ids of their own.
-LIST_ID_ANY  = "any"
-LIST_ID_NONE = "none"
-
 # Polling intervals (seconds)
 DEFAULT_STATS_INTERVAL_SEC   = 300   # 5 min - configurable in controller UI
 DEFAULT_SANITY_INTERVAL_SEC  = 900   # 15 min - configurable
